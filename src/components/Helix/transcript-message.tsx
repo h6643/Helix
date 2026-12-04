@@ -492,7 +492,7 @@ export const ToolStreamFold = React.memo(function ToolStreamFold({
  * 按「正文段落」分节——每个 text 段落是节标题（不缩进），其后的思考/工具行
  * 归属这段落；首段正文之前（前言）无标题。全部过程行（含前言）左竖线
  * 缩进；每段思考独立一行，不合并；每节的过程行再包一层「中间步骤」
- * 折叠行（本节步骤运行中展开、本节最后一步做完自动收起，不等整轮结束）。节间行距交给 space-y-3 一把尺子。
+ * 折叠行（本节还有没做完的动作时展开，本节最后一步做完即自动收起，不等整轮任务）。节间行距交给 space-y-3 一把尺子。
  */
 export const ProcessSectionList = React.memo(function ProcessSectionList({
   sections,
@@ -521,10 +521,11 @@ export const ProcessSectionList = React.memo(function ProcessSectionList({
   return (
     <div className="space-y-3">
       {sections.map((sec, si) => {
-        // 本节的「运行中」：整轮在流式，且节内还有没做完的动作——
-        // 工具步骤未收尾（startedAt 有、finishedAt 无），或整条消息正在流的
-        // 思考块落在这个节里。判定只看**本节自己的步骤**：本节最后一步做完
-        // 就自动收起，不等整个任务结束；后面模型再想/再跑会进入新的节。
+        // 本节的「运行中」：整轮在流式，且节内还有没做完的动作——工具步骤
+        // 未收尾（startedAt 有、finishedAt 无），或正在流的思考块落在本节。
+        // 只看本节自己的步骤：本节最后一步做完就自动收起，不等整个任务结束。
+        // 步骤空窗的「折一下又弹开」由 ProcessFold 的 collapseDelayMs 宽限期
+        // 吸收——这里保持判据如实反映步骤状态，闪动交给折叠层处理。
         const secRunning =
           isStreaming &&
           sec.items.some((item) =>
@@ -660,12 +661,13 @@ export const ProcessSectionList = React.memo(function ProcessSectionList({
               </div>
             )}
             {/* 每节的过程行（思考/工具）都包一层「中间步骤」折叠行：
-                本节步骤运行中展开、本节最后一步做完自动收起（不等整个任务），
-                中途用户可自由开合。有正文的节 = 正文 + 折叠行；无正文的节
-                只有折叠行。 */}
+                本节还有没做完的动作时展开、最后一步做完即自动收起（不等
+                整轮任务），中途用户可自由开合。有正文的节 = 正文 + 折叠行；
+                无正文的节只有折叠行。 */}
             {sec.items.length > 0 && (
               <ProcessFold
                 streaming={secRunning}
+                collapseDelayMs={700}
                 summary={
                   <FoldTitle
                     label="中间步骤"
@@ -716,26 +718,34 @@ export const FoldTitle = ({
 );
 
 /**
- * 「已完成」过程卡的外层折叠。open 跟随流式边沿：本轮开始跑就展开，跑完自动
- * 收起成「已完成」；两次边沿之间完全由用户开合。
+ * 过程卡的外层折叠。open 跟随流式边沿：开始跑就展开，跑完自动收起；
+ * 两次边沿之间完全由用户开合。
  *
  * 不要用 `open={streaming}` 直接绑：那样每次重渲染都会把用户的开合状态冲掉。
  * 也不要在 ref 回调里写 `el.open = true`：行内 ref 每次重渲染都会重新执行，
  * 用户刚点收起，下一次面板更新（每秒耗时 tick 就够）就被撑回去，表现为
  * 「完成后默认展开且点不动」。
+ *
+ * collapseDelayMs 只作用于「收起」方向：本节最后一步做完时先等一小段时间，
+ * 若这段时间里下一个动作到达（streaming 重新变 true）就取消收起，从而消除
+ * 步骤间空窗导致的「折一下又弹开」。展开仍然即时，不引入任何延迟感。
  */
 export const ProcessFold = ({
   streaming,
   summary,
   children,
   autoExpand = true,
+  collapseDelayMs = 0,
 }: {
   streaming: boolean;
   summary: React.ReactNode;
   children: React.ReactNode;
   /** true（缺省）：流式开始展开、跑完自动收起（消息级「已完成」卡）；
-   *  false：默认折叠、不随流式边沿开合，用户点标题才展开（节级「中间步骤」）。 */
+   *  false：默认折叠、不随流式边沿开合，用户点标题才展开。 */
   autoExpand?: boolean;
+  /** 收起宽限期（毫秒），缺省 0 = 立即收起。节级「中间步骤」传 ~700ms
+   *  抵消步骤间空窗；消息级「已完成」卡保持 0，完成即收起。 */
+  collapseDelayMs?: number;
 }) => {
   const [open, setOpen] = useState(autoExpand ? streaming : false);
   const wasStreaming = useRef(streaming);
@@ -743,8 +753,19 @@ export const ProcessFold = ({
     if (!autoExpand) return;
     if (wasStreaming.current === streaming) return;
     wasStreaming.current = streaming;
-    setOpen(streaming);
-  }, [streaming, autoExpand]);
+    if (streaming) {
+      setOpen(true);
+      return;
+    }
+    if (collapseDelayMs <= 0) {
+      setOpen(false);
+      return;
+    }
+    // cleanup 在下一次 streaming 边沿（或卸载）时执行：空窗内新动作到达即可
+    // 取消这次收起——这是「不闪」的关键，判据本身不需要延迟。
+    const timer = window.setTimeout(() => setOpen(false), collapseDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [streaming, autoExpand, collapseDelayMs]);
   return (
     <details
       // 行距交给最近的 space-y 容器统一（与消息间的 space-y-3 同值）；

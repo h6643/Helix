@@ -806,15 +806,25 @@ export function Sidebar({ onNewTask, collapsed = false }: SidebarProps) {
       ...p,
       kind: "local",
     }));
-    const remote: SidebarProject[] = externalServices.map((svc) => ({
-      dir: remoteWorkDirForService(svc),
-      label: remoteProjectLabel(svc),
-      kind: "remote",
-      sessions: remoteBuckets.byService.get(svc.id) ?? [],
-      isPinned: false,
-      service: svc,
-      connected: remoteMode?.serviceId === svc.id,
-    }));
+    const remote: SidebarProject[] = externalServices.map((svc) => {
+      const connected = remoteMode?.serviceId === svc.id;
+      // 虚拟键必须带上真实远端目录，否则「新建对话」会解析出 remotePath=undefined，
+      // 后端回落到 "~" —— agent 跑在 home，而不是向导里选的那个项目目录。
+      // 连着的那台以后端回灌的 remoteMode.remotePath 为准（服务器行记的可能旧）；
+      // 没连的用行里保存的值。
+      const effectivePath = connected
+        ? remoteMode?.remotePath || svc.remotePath
+        : svc.remotePath;
+      return {
+        dir: remoteWorkDirForService(svc, effectivePath),
+        label: remoteProjectLabel(svc),
+        kind: "remote",
+        sessions: remoteBuckets.byService.get(svc.id) ?? [],
+        isPinned: false,
+        service: svc,
+        connected,
+      };
+    });
     const lastUsed = (g: SidebarProject) =>
       g.sessions[0]?.createdAt ?? g.sessions[0]?.savedAt ?? 0;
     return [...local, ...remote].sort((a, b) => {

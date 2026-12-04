@@ -736,6 +736,8 @@ interface HelixState
   /** 远程对话探活不可达的 cid（见 setRemoteUnreachable 注释）。 */
   remoteUnreachableCids: Record<string, boolean>;
   setRemoteUnreachable: (cid: string, on: boolean) => void;
+  /** 隧道重新连上时清空所有不可达标记（否则旧对话会一直挂着“请先连接”）。 */
+  clearRemoteUnreachable: () => void;
   sessionHistory: string[];
   sessionHistoryIndex: number;
   /** direction 步进 sessionHistory；给 targetId 时直接跳到该会话在栈中的
@@ -3107,6 +3109,12 @@ export const useHelixStore = create<HelixState>()((set, get, store) => ({
               const { [cid]: _drop, ...rest } = s.remoteUnreachableCids;
               return { remoteUnreachableCids: rest };
             })(),
+    ),
+  clearRemoteUnreachable: () =>
+    set((s) =>
+      Object.keys(s.remoteUnreachableCids).length
+        ? { remoteUnreachableCids: {} }
+        : {},
     ),
   setCurrentSessionId: (id) =>
     set((state) => {

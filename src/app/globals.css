@@ -1828,6 +1828,29 @@ nav::-webkit-scrollbar-thumb:hover {
   to { background-position: 0 16px; }
 }
 
+/* 思考强度滑杆：白色高光沿绿→蓝渐变轨道持续扫过，制造流动感。
+   底层渐变不动，保留「低=绿 / 高=蓝」的档位语义。 */
+@keyframes reasoning-slider-sheen {
+  0%   { transform: translateX(-130%); }
+  100% { transform: translateX(330%); }
+}
+
+.reasoning-slider-sheen {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 30%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: reasoning-slider-sheen 2.6s linear infinite;
+  pointer-events: none;
+}
+
 .step-enter {
   animation: step-slide-in 0.25s ease-out;
 }

@@ -33,6 +33,10 @@ export function useRemoteTunnelReconcile(services: ExternalService[]) {
     const matched = s?.connected
       ? services.find((x) => x.id === activeId)
       : undefined;
+    // 隧道已连上：清掉启动时（隧道未起）给远程对话打上的“不可达”标记，
+    // 否则连上后旧对话仍挂着“远程服务器当前不可达，请先连接”。发送前还会
+    // 再探一次，真不可达会重新标记，不会误放行。
+    if (matched) useHelixStore.getState().clearRemoteUnreachable();
     setRemoteMode(
       matched
         ? {

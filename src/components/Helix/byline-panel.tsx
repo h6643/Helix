@@ -737,7 +737,7 @@ export function BylinePanel() {
               overflowWrap: "anywhere",
             }}
           />
-          <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-2.5 flex-wrap">
+          <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-2.5">
             {/* 会话级工具条：plan 与模型只作用于当前旁路会话（写 planModeBySession /
                 modelBySession 的 btw-cid 键，handleRun 每轮经 set_mode / set_model
                 透传到该会话的实例）；权限档写的是主线那条对话在扩展配置里的格子。 */}
@@ -782,14 +782,14 @@ export function BylinePanel() {
                   </button>
                   <BusyBehaviorSelector compact />
                   <ContextUsageIndicator sessionId={btwCid} />
-                  <div className="relative min-w-0 max-w-[140px]">
+                  <div className="relative min-w-0 max-w-[140px] shrink">
                     <button
                       type="button"
                       onClick={(e) => {
                         toggleModelDropdown(e.currentTarget);
                       }}
                       data-tip="模型（仅本旁路会话）"
-                      className="flex w-full items-center justify-between gap-1.5 min-w-0 px-2.5 h-8 rounded-xl ui-text-sm2 transition-all duration-200 text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                      className="flex w-full items-center justify-between gap-1.5 min-w-0 whitespace-nowrap px-2.5 h-8 rounded-xl ui-text-sm2 transition-all duration-200 text-muted-foreground hover:text-foreground hover:bg-muted/50"
                     >
                       <span className="truncate min-w-0 text-left">
                         {effectiveModel
@@ -800,16 +800,12 @@ export function BylinePanel() {
                       </span>
                     </button>
                   </div>
-                  <ReasoningEffortControl
-                    value={reasoningEffort}
-                    onChange={(v) => setReasoningEffort(v)}
-                  />
                   {isRunning ? (
                     <button
                       type="button"
                       onClick={stopByline}
                       data-tip="停止"
-                      className="flex items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
+                      className="flex shrink-0 items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
                     >
                       <Square className="size-3.5 shrink-0 fill-current" />
                     </button>
@@ -819,7 +815,7 @@ export function BylinePanel() {
                       onClick={handleSend}
                       disabled={!draft.trim()}
                       data-tip="发送"
-                      className="flex items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
+                      className="flex shrink-0 items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
                     >
                       <ArrowUp className="size-3.5 shrink-0" />
                     </button>
@@ -1005,6 +1001,13 @@ export function BylinePanel() {
                         </div>
                       </div>
                     ))}
+                  </div>
+                  <div className="border-t border-border/30">
+                    <ReasoningEffortControl
+                      inline
+                      value={reasoningEffort}
+                      onChange={(v) => setReasoningEffort(v)}
+                    />
                   </div>
                   </div>,
                   document.body,

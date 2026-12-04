@@ -10,16 +10,11 @@ import {
   Check,
   ChevronDown,
   Search,
-  Server,
-  Folder,
-  Cloud,
   ArrowDown,
   ArrowUp,
   X,
   Square,
   Plus,
-  FolderPlus,
-  ListOrdered,
   AlertTriangle,
   WifiOff,
   GitBranch,
@@ -27,10 +22,6 @@ import {
   CornerUpLeft,
   Link,
   MessageSquarePlus,
-  Pencil,
-  Trash2,
-  Send,
-  ListChecks,
 } from "lucide-react";
 import React, {
   useState,
@@ -48,6 +39,7 @@ import {
   type ApprovalRequest,
   type PlanReviewRequest,
 } from "./approval-dialog";
+import { BranchPicker, type BranchPickerHandle } from "./branch-picker";
 import { ContextUsageIndicator } from "./context-usage";
 import { FileChangeSummary } from "./file-change-summary";
 import { FileChangeSummaryCard } from "./file-change-summary-card";
@@ -88,11 +80,9 @@ import {
 import { captureContextBreakdown } from "@/lib/context-capture";
 import {
   isElectron,
-  electronDialog,
   electronHelix,
   electronGit,
   helixApi,
-  sendRpc,
 } from "@/lib/electron-bridge";
 import { isSessionBackfillNotice } from "@/lib/extension-notices";
 import { generateId } from "@/lib/format";
@@ -100,8 +90,6 @@ import {
   processClipboardImage,
   canAddMoreImages,
   dataUrlToBlob,
-  blobToDataUrl,
-  compressImage,
   extractImageDataUrls,
 } from "@/lib/image-utils";
 import { debug, traceCard } from "@/lib/logger";
@@ -118,12 +106,9 @@ import {
   type RemoteModelSnapshot,
 } from "@/lib/remote-models";
 import {
-  findServiceByRemoteWorkDir,
   isRemoteWorkDir,
   parseRemoteWorkDir,
   probeRemoteReachability,
-  remoteAvailable,
-  remoteProjectLabel,
 } from "@/lib/remote-projects";
 import {
   diffLanguageForPath,
@@ -137,7 +122,6 @@ import {
 import {
   ensureSessionMapLoaded,
   loadSessionMap,
-  persistSessionMapEntries,
   sidCandidates,
   type SessionMapEntry,
 } from "@/lib/session-map";
@@ -166,7 +150,6 @@ import {
   useHelixStore,
   type ImageAttachment,
   type FileAttachment,
-  type LinkAttachment,
   type ExecutionStep,
   type StreamingResponseBlock,
 } from "@/stores/helix-store";
@@ -177,8 +160,38 @@ import {
 } from "@/stores/helix-types";
 import type { ApprovalLevel } from "@/stores/helix-types";
 import type { ChatMessage, PendingChange } from "@/stores/helix-types";
-import type { ReasoningEffortLevel } from "@/stores/helix-types";
 import { loadCompressionNoticesFromPersistence } from "@/stores/slices/compression-records-slice";
+import {
+  awaitSessionMap,
+  classifyModelError,
+  closeToolStep,
+  fileToAttachment,
+  INTERRUPTED_NOTE,
+  isAbortErrorText,
+  localProjectRoot,
+  lookupSessionSidsForConversation,
+  persistSessionMap,
+  rebindSessionSid,
+  collectFileChanges,
+  EMPTY_LINKS,
+  loadInputHistory,
+  saveInputHistory,
+  INPUT_HISTORY_MAX,
+  truncateMessage,
+  MAX_STREAM_CHARS,
+  SEED_MARKER,
+  type DisplayItem,
+  type ResponseBlock,
+} from "./agent-flow-panel-utils";
+import {
+  BusyBehaviorSelector,
+  PendingQueueIndicator,
+  ReasoningEffortControl,
+} from "./composer-controls";
+// 兼容 byline-panel.tsx 的历史导入路径。
+export { BusyBehaviorSelector, ReasoningEffortControl } from "./composer-controls";
+import { ProjectChip } from "./project-chip";
+import { QueueList } from "./queue-list";
 
 // ── Persisted per-conversation backend session map ──────────────────────────
 // `sessionMapRef` lives in component memory and is wiped on every app restart.
@@ -211,181 +224,8 @@ type FsScanNode = {
   children?: FsScanNode[];
 };
 
-async function persistSessionMap(map: Map<string, SessionMapEntry>) {
-  try {
-    // 按 key 合并写磁盘现值，绝不用内存 Map 整表覆盖：冷启动阶段内存 Map 可能
-    // 还是空的，整表覆盖会把其它对话的 sid 一起抹掉——那是 handleRun 之外
-    // 第二个独立的 SID 丢失制造器（"明明之前有 SID，为什么 map 后来没了"）。
-    // 写盘时还会做两件护栏：`mergeSessionMapEntry` 拒绝把 sid 写空（保留磁盘
-    // 现值 + warn），以及同步刷新磁盘反向索引（见 session-map.ts）。
-    await persistSessionMapEntries(map);
-  } catch {
-    /* best-effort persistence — never block the UI on it */
-  }
-}
 
-/**
- * 内存 sessionMap 丢了 live sid 之后的磁盘反查：conversation id → 它历史上
- * 绑过的**全部** sid（新→旧）。
- *
- * 注意这是"候选列表"而不是单个答案：同一个对话可能在 /clear、重建后换过 sid，
- * 新的那个 jsonl 才更可能是活的，但只有逐个 resume 才知道哪个真的还在磁盘上，
- * 所以把决定权交给调用方的恢复阶梯。
- *
- * 尽力而为：查不到 / 非 Electron / RPC 失败一律返回空数组，调用方继续走下一级
- * 恢复（历史 sid → 指纹 → 重建），不因兜底失败而报错。
- */
-async function lookupSessionSidsForConversation(
-  cid: string,
-): Promise<string[]> {
-  if (!isElectron() || !cid) return [];
-  try {
-    const r = (await electronHelix.send("session/index_lookup_conversation", {
-      conversation_id: cid,
-    })) as { session_ids?: unknown };
-    const sids: unknown[] = Array.isArray(r?.session_ids) ? r.session_ids : [];
-    return sids.filter((s): s is string => typeof s === "string" && !!s.trim());
-  } catch {
-    return [];
-  }
-}
 
-/**
- * sessionMap 硬门槛：等水合完成，并在 ref 还是空 Map 时灌入解析结果。
- *
- * 调用方必须 `await` 它**之后**才读 `existing`——`existing` 绝不能在 await 之前
- * 捕获。冷启动时 ref 是空的，提前捕获会拿到 `undefined` 并被判成"全新对话"，
- * 进而 `session/new` 铸造一个空会话覆盖映射（2026-09-20 `01a0bce1` →
- * `01a0befe`，重启后 3 分 17 秒发的那条消息，`msgs=0 seed_len=0`）。
- *
- * 语义是「未加载 → 暂停等待」，不是「没加载好就 fallback 成空」。
- */
-async function awaitSessionMap(ref: {
-  current: Map<string, SessionMapEntry>;
-}): Promise<Map<string, SessionMapEntry>> {
-  const loaded = await ensureSessionMapLoaded();
-  if (ref.current.size === 0 && loaded.size > 0) {
-    // 挂载 effect 可能还没把解析结果灌进来；直接用真值兜底。
-    ref.current = loaded;
-  }
-  return ref.current;
-}
-
-/**
- * 把「本轮没有任何可见内容」的原因归类成可辨识的形态。
- *
- * 之前只有一句「本轮运行已结束，但模型未返回任何可见内容」——而真实原因几乎
- * 总是一个具体的 HTTP 状态码（400 参数错、401/403 凭据、404 端点/模型不存在、
- * 429 限流、5xx 服务端），用户看不出下一步该改什么。pi 把 provider 的原始
- * 错误原样放在 assistant 消息的 `errorMessage` 里（例如
- * `404 {"error":{"message":"Invalid URL (POST /v1/v1/messages)"}}`），网关在
- * `agent_settled` 时透传到 `session/complete.error`。
- *
- * 只按错误文本分类，不做任何猜测：抓不到状态码就退回「未知」，同时保留原文
- * 摘要，至少能看到 provider 说了什么。
- */
-function classifyModelError(raw: string): { label: string; detail: string } {
-  const msg = (raw || "").trim();
-  if (!msg) return { label: "未知", detail: "模型没有返回任何内容" };
-
-  const flat = msg.replace(/\s+/g, " ");
-  const status = /^([1-5]\d\d)\b/.exec(flat)?.[1];
-  // 404/401 这类错误体里常带别的数字，只在开头附近找状态码。
-  const code = status ?? flat.slice(0, 80).match(/\b([45]\d\d)\b/)?.[1] ?? "";
-
-  const detail =
-    flat.length > 300 ? flat.slice(0, 300).replace(/\s+$/, "") + "…" : flat;
-  const withDetail = (label: string): { label: string; detail: string } => ({
-    label,
-    detail: detail ? `${label}：${detail}` : label,
-  });
-
-  if (code) {
-    if (code === "400") return withDetail("400 请求被拒绝");
-    if (code === "401" || code === "403") return withDetail("401/403 凭据无效");
-    if (code === "404") {
-      // baseUrl 末尾已带 /v1 时，pi 再拼协议路径会变成 /v1/v1/…
-      return /\/v\d+\/v\d+\//.test(flat)
-        ? withDetail("404 端点不存在（路径重复，检查 baseUrl 末尾的 /v1）")
-        : withDetail("404 端点或模型不存在");
-    }
-    if (code === "408") return withDetail("408 请求超时");
-    if (code === "413") return withDetail("413 请求体过大");
-    if (code === "422") return withDetail("422 参数校验失败");
-    if (code === "429") return withDetail("429 触发限流");
-    if (code === "500") return withDetail("500 服务端错误");
-    if (code === "502") return withDetail("502 网关错误");
-    if (code === "503") return withDetail("503 服务暂不可用");
-    if (code === "504") return withDetail("504 网关超时");
-    if (/^5\d\d$/.test(code)) return withDetail(`${code} 服务端错误`);
-    if (/^[34]\d\d$/.test(code)) return withDetail(`${code} 请求失败`);
-  }
-
-  const lower = flat.toLowerCase();
-  const hit = (re: RegExp, label: string) =>
-    re.test(lower) ? withDetail(label) : null;
-
-  return (
-    hit(
-      /context.{0,12}(exceed|length|window)|context_length_exceeded|maximum context|prompt is too long/,
-      "上下文超出模型窗口",
-    ) ??
-    hit(
-      /insufficient_(quota|balance)|quota( exceeded|exceeded)?|billing|no credits|out of credits|not activated|arrears/,
-      "额度或余额不足",
-    ) ??
-    hit(
-      /model not found|unknown model|does not exist|no such model|model_not_found/,
-      "模型不存在",
-    ) ??
-    hit(/invalid url|invalid_request|bad request/, "400 请求被拒绝") ??
-    hit(
-      /etimedout|esockettimeout|request timed out|timed? ?out|deadline exceeded/,
-      "请求超时",
-    ) ??
-    hit(/econnrefused|connection refused/, "连接被拒绝（服务未启动？）") ??
-    hit(
-      /enotfound|getaddrinfo|dns|name or service not known/,
-      "DNS 解析失败",
-    ) ??
-    hit(/econnreset|socket hang up|connection reset/, "连接中断") ??
-    hit(/network|fetch failed|failed to fetch/, "网络错误") ??
-    hit(/stopReason: error/, "模型返回错误") ??
-    withDetail("未知")
-  );
-}
-
-/** 中断不是模型错误。用户按「停止」、plan 退出、或网关交接清场都会让 pi 的在飞
- *  请求带着 AbortError 文案上报（node/WebView2 的 "This operation was aborted"），
- *  把它报成「⚠️ 模型返回错误」会让人以为上游坏了去查凭据/限流，实际只是本回合没跑完。
- *  只认「整句就是一次中断」的短文案：上游 5xx 的错误体里偶尔也带 abort 字样，
- *  长文案照旧原样进正文，不能顺手吞掉。 */
-function isAbortErrorText(raw: string): boolean {
-  const flat = (raw || "").replace(/\s+/g, " ").trim().toLowerCase();
-  return flat.length <= 120 && flat.includes("abort");
-}
-
-/** 中断回合的收尾标记，与 handleRun 的 AbortError 分支同一份文案。 */
-const INTERRUPTED_NOTE = "*[执行已中断]*";
-
-/** Update a conversation's mapping to a (possibly new) backend sid, keeping
- *  every sid it previously used in `sids`. Disk delegation manifests stay
- *  filed under the sid that was live when the child ran — without the
- *  history, /clear or a restart-rebuild switches the conversation to a fresh
- *  sid and its sub-agent records become unreachable. */
-function rebindSessionSid(
-  map: Map<string, SessionMapEntry>,
-  cid: string,
-  next: Omit<SessionMapEntry, "sids">,
-) {
-  const prev = map.get(cid);
-  const sids = new Set([
-    ...(prev?.sids || []),
-    ...(prev ? [prev.sid] : []),
-    next.sid,
-  ]);
-  map.set(cid, { ...next, sids: [...sids] });
-}
 
 // ── Diff capture from backend inline_diff ─────────────────────────────────
 // 「已修改」卡片的登记逻辑（路径推断 / 形态校验 / undoUnsafe / sids 去重）全部
@@ -393,692 +233,25 @@ function rebindSessionSid(
 // 事件时调一次。**别把这段逻辑再写回本文件**：2026-09-22 它整块丢过一次，
 // 结果卡片静默消失（剩下的两条旧登记路径在 pi 后端下永远不成立）。
 
-/**
- * 项目根，但只在**本机**语义下有意义：远程对话（workDir 是 `remote://…` 虚拟键）
- * 返回 null。这类值喂给本地 fs/git IPC 要么报路径非法、要么静默扫到别的仓库；
- * 用来判断「这个绝对路径在不在项目内」也同样错（远端 `/home/...` 不可能有本机
- * 前缀）。调用方拿到 null 应当走「本机什么都不知道」的保守分支。
- */
-function localProjectRoot(dir: string | null): string | null {
-  return dir && !isRemoteWorkDir(dir) ? dir : null;
-}
 
 // ==== Types ============================================================================================
 
 // ==== Interleaved response blocks (text -> tool groups) ====
 
-type ResponseBlock = StreamingResponseBlock;
 
-/**
- * 工具收尾：写结束时刻并算出耗时（折叠标签右端那一行用这些 startedAt/finishedAt
- * 算出该段的墙上跨度，单个工具卡上不再显示时间）。
- * 只在 tool_call 步骤上生效；没有 startedAt 的步骤（旧数据）不算耗时，
- * 免得用 timestamp 猜出一个假的数字。
- */
-function closeToolStep(
-  s: ExecutionStep,
-  failed: boolean,
-  finishedAt: number,
-): ExecutionStep {
-  return {
-    ...s,
-    status: failed ? ("failed" as const) : ("completed" as const),
-    finishedAt,
-    duration_s:
-      s.startedAt != null
-        ? Math.max(0, (finishedAt - s.startedAt) / 1000)
-        : s.duration_s,
-  };
-}
 
 // ==== Helpers ========================================================================================
 
-const TEXTUAL_MIME_RE =
-  /^(text\/|application\/(json|xml|javascript|typescript|x-sh|csv|yaml|toml|x-www-form-urlencoded)|image\/(svg\+xml))/;
-const TEXTUAL_EXT =
-  /\.(txt|md|markdown|mdx|json|yml|yaml|toml|csv|ts|tsx|js|jsx|py|java|c|cpp|h|hpp|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|less|xml|log|env|gitignore|dockerfile|makefile|rst|tex)$/i;
-
-function isTextualFile(file: File): boolean {
-  if (TEXTUAL_MIME_RE.test(file.type)) return true;
-  return TEXTUAL_EXT.test(file.name);
-}
-
-// Convert a dropped/picked File into a FileAttachment (reads image preview + base64).
-async function fileToAttachment(file: File): Promise<FileAttachment> {
-  const isImage = file.type.startsWith("image/");
-  const dataUrl = await blobToDataUrl(file);
-  let compressedDataUrl = dataUrl;
-  if (isImage) {
-    const compressed = await compressImage(dataUrl);
-    if (compressed !== dataUrl) {
-      compressedDataUrl = compressed;
-    }
-  }
-  return {
-    id: generateId(),
-    name: file.name,
-    size: file.size,
-    mime: file.type || "application/octet-stream",
-    kind: isImage ? "image" : isTextualFile(file) ? "text" : "file",
-    dataUrl: isImage ? compressedDataUrl : undefined,
-    // 文本/其他文件也要填 base64，否则 prompt 构建时无法 inline 内容
-    // （原先只对图片填 base64，导致文本文件内容永远发不出去）
-    base64: isImage
-      ? compressedDataUrl.split(",")[1] || ""
-      : isTextualFile(file)
-        ? dataUrl.split(",")[1] || ""
-        : "",
-    // Only available in Electron (File has a `path` prop injected by Chromium)
-    path: (file as File & { path?: string }).path,
-  };
-}
-
-// ==== Reasoning Effort Select ==================================================================
-
-/**
- * 前端展示的思考强度档位：只暴露低 / 中 / 高三档。
- *
- * 底层 ReasoningEffortLevel 有 9 个值（none/off/minimal/low/medium/high/
- * xhigh/max/ultra）——那是**与 pi 后端通信的协议枚举**，不同 provider 暴露的
- * 子集不同，不能删。这里只收敛前端可选范围：三档对用户足够表达意图，
- * 7 档下拉里「极低 / 轻度」「极高 / 最高」的差别在实际使用中几乎感知不到，
- * 却要用户在发送前多做一次判断。
- *
- * 映射（后端值 → 展示档）在 normalizeReasoningDisplay 里完成；这里保持
- * 与 pi 通信的原值，不自己造中间值。
- */
-const REASONING_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-];
 
 
-function normalizeReasoningDisplay(
-  level: ReasoningEffortLevel | undefined,
-): ReasoningEffortLevel {
-  switch (level) {
-    case "medium":
-      return "medium";
-    case "high":
-    case "xhigh":
-    case "max":
-    case "ultra":
-      return "high";
-    default:
-      return "low";
-  }
-}
 
-export function ReasoningEffortControl({
-  value,
-  onChange,
-}: {
-  value: ReasoningEffortLevel;
-  onChange: (_v: ReasoningEffortLevel) => void;
-}) {
-  // 按当前模型能力收敛可选档：不同 provider 暴露的等级不同（有的没有
-  // xhigh/max，有的不支持推理）。不收敛的话，用户选了个模型不支持的档，
-  // pi 会在发送时静默裁剪，而界面还显示着选中的那个。
-  // null = 还没拿到能力表（首次挂载 / 非 Electron），先全量显示。
-  const [levels, setLevels] = useState<Set<string> | null>(null);
-  const activeProvider = useHelixStore((s) => s.apiConfig?.provider);
-  const activeModel = useHelixStore((s) => s.activeModel);
 
-  // 回显用的归一化值：store 里可能是 xhigh/minimal/off 等三档之外的值
-  // （旧版本留下的、或其他面板设的），先归一到低/中/高，再拿去匹配选项。
-  // 注意只影响**显示**——onChange 传出去的仍是用户新选的三档原值。
-  const displayValue = normalizeReasoningDisplay(value);
 
-  useEffect(() => {
-    if (!isElectron()) return;
-    let cancelled = false;
-    void (async () => {
-      const api = helixApi();
-      if (!api) return;
-      try {
-        const r = (await api.send("get_available_thinking_levels")) as
-          | { levels?: unknown }
-          | null;
-        const arr = Array.isArray(r?.levels)
-          ? (r!.levels as unknown[]).filter(
-              (x): x is string => typeof x === "string",
-            )
-          : null;
-        if (cancelled || !arr || arr.length === 0) return;
-        setLevels(new Set(arr));
-        // 当前选择不被这个模型支持时，自动收敛到第一个支持的档（按档位序），
-        // 而不是等 pi 在发送时静默裁剪。
-        //
-        // 用 displayValue 而不是原 value 判断：模型只支持 medium 时，store 里
-        // 的 xhigh 归一到 high 后仍不被支持，会正确触发收敛；若用原值判断，
-        // xhigh 恰好在 arr 里就不会收敛，但用户看到的却是「高」。
-        if (!arr.includes(displayValue)) {
-          const fallback = REASONING_OPTIONS.find((o) => arr.includes(o.value));
-          if (fallback && fallback.value !== displayValue)
-            onChange(fallback.value);
-        }
-      } catch {
-        /* 拿不到能力表就不收敛，保持全量可选 */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeProvider, activeModel, displayValue, onChange]);
-
-  // 只保留模型支持的三档。能力表里可能有 minimal/xhigh 等值，它们不在
-  // REASONING_OPTIONS 里，filter 后自然消失。
-  // 极端情况：模型只暴露了三档之外的值（如只有 minimal）→ options 为空，
-  // 此时退化为全量三档，避免下拉变空、控件失效。
-  const filtered = levels
-    ? REASONING_OPTIONS.filter((o) => levels.has(o.value))
-    : REASONING_OPTIONS;
-  const options = filtered.length > 0 ? filtered : REASONING_OPTIONS;
-  const idx = options.findIndex((o) => o.value === displayValue);
-  // 兜底档用「中」而不是数组末位：归一化后 displayValue 必定是 low/medium/
-  // high 之一，正常情况下 idx >= 0。真落到这里说明 options 被能力表过滤得
-  // 极奇怪（比如只剩 high），此时选中间档比选最高档更稳妥——「高」会明显
-  // 拉慢每轮响应。
-  const fallbackIdx = options.findIndex((o) => o.value === "medium");
-  const safeIdx =
-    idx >= 0
-      ? idx
-      : fallbackIdx >= 0
-        ? fallbackIdx
-        : Math.floor(options.length / 2);
-  const current = options[safeIdx];
-
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({});
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (triggerRef.current?.contains(t)) return;
-      if (panelRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
-
-  const toggle = () => {
-    if (!open && triggerRef.current) {
-      const r = triggerRef.current.getBoundingClientRect();
-      const panelWidth = 192; // w-48
-      let left = r.left + r.width / 2 - panelWidth / 2;
-      left = Math.max(8, Math.min(left, window.innerWidth - panelWidth - 8));
-      setPanelStyle({
-        position: "fixed",
-        left,
-        bottom: window.innerHeight - r.top + 8,
-        zIndex: 50,
-      });
-    }
-    setOpen((v) => !v);
-  };
-
-  const trackRef = useRef<HTMLDivElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
-
-  const handlePos = useCallback(
-    (clientX: number) => {
-      if (!trackRef.current) return;
-      const r = trackRef.current.getBoundingClientRect();
-      const x = Math.min(Math.max(clientX - r.left, 0), r.width);
-      const ratio = x / r.width;
-      const max = Math.max(0, options.length - 1);
-      const nextIdx = Math.max(0, Math.min(max, Math.round(ratio * max)));
-      const nextValue = options[nextIdx].value;
-      // 与 displayValue 比较而不是原 value：原值可能是 xhigh 等三档之外的值，
-      // 那样每次拖动都会判定「变化了」并重复 onChange，尽管用户拖到的是同一档。
-      if (nextValue !== displayValue) onChange(nextValue);
-    },
-    [options, displayValue, onChange],
-  );
-
-  const onPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      setIsDragging(true);
-      e.currentTarget.setPointerCapture(e.pointerId);
-      handlePos(e.clientX);
-    },
-    [handlePos],
-  );
-
-  const onPointerMove = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!isDragging) return;
-      handlePos(e.clientX);
-    },
-    [isDragging, handlePos],
-  );
-
-  const onPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    setIsDragging(false);
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      /* no-op */
-    }
-  }, []);
-
-  return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={toggle}
-        className="ui-text-sm2 font-medium text-muted-foreground hover:text-foreground px-2.5 h-8 w-14 rounded-xl hover:bg-muted/50 transition-all duration-200 whitespace-nowrap text-center"
-      >
-        {current.label}
-      </button>
-      {open &&
-        createPortal(
-          <div
-            ref={panelRef}
-            style={panelStyle}
-            className="p-2 bg-card border border-border/40 rounded-xl shadow-2xl flex flex-col gap-1 w-48 select-none animate-scale-in"
-          >
-            <div className="flex items-center justify-between">
-              <span className="ui-text-sm2 font-medium text-foreground/60">
-                推理强度
-              </span>
-              <span className="ui-text-sm2 font-medium text-primary">
-                {current.label}
-              </span>
-            </div>
-            <div
-              ref={trackRef}
-              className="relative h-2.5 rounded-full bg-muted/60 cursor-pointer touch-none"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerLeave={onPointerUp}
-            >
-              {options.map((o, i) => {
-                const active = i === safeIdx;
-                return (
-                  <div
-                    key={o.value}
-                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${active ? "size-2.5 bg-primary" : "size-1.5 bg-foreground/20"}`}
-                    style={{
-                      left: `${(i / Math.max(1, options.length - 1)) * 100}%`,
-                    }}
-                  />
-                );
-              })}
-            </div>
-          </div>,
-          document.body,
-        )}
-    </>
-  );
-}
 
 // ==== Main Component ============================================================================
 
-// ── 内存守卫：单条截断 + 流式上限 ────────────────────────────────────────
-// 长期会话把完整历史（含工具输出/思考/steps）堆在渲染进程，normalized +
-// markdown + DOM 多份副本最终会顶爆 V8 堆。超长单条截断、流式缓冲设上限，把内存
-// 压成「体量限定」。曾经还有一层「最近 80 条完整渲染、更早的折成摘要块」的折叠，
-// 已按他的要求删除：那会让上方历史变成「更早的 N 条消息」，他要看到原文。
-// 持久化数据从来是全量，搜索也基于完整内容。
-const MAX_MESSAGE_CHARS = 200_000; // 单条正文上限（超出截断显示）
-const MAX_REASONING_CHARS = 40_000;
-const MAX_STEP_CHARS = 60_000; // 单步工具输出上限
-const MAX_STREAM_CHARS = 400_000; // 流式正文缓冲上限（防单次 run 失控）
-const TRUNC_MARK = "…[内容过长已截断]";
-// 网关重建会话时注入的历史重放块的完整标识句，与 Rust 侧 seed_history_prompt
-// （src-tauri/src/pi_gateway.rs）里的标记一致。本地历史里如果躺着上一轮注入
-// 的这段文本，再把它当历史重放一次就是"系统注入被反复叠加"的来源。
-// 用完整句子（而非短前缀）做 contains 判定：注入块被回灌/重放后可能嵌在
-// 其他消息中间，短前缀 startsWith 会漏判（2026-09-19 四连铸残留 4/3/2/4 层
-// 的根因）。判定逻辑在 seedHistory 与 buildBtwTranscript 两处内联。
-const SEED_MARKER = "（系统注入：以下是本次会话恢复的先前对话记录";
 
-type DisplayItem =
-  | { kind: "message"; msg: ChatMessage }
-  | { kind: "status"; id: string; text: string; emphasis?: "compress" }
-  | { kind: "compressing"; id: string; text: string }
-  | { kind: "divider"; id: string; text: string }
-  | {
-      kind: "fileChanges";
-      id: string;
-      msg: ChatMessage;
-      changes: PendingChange[];
-    };
 
-function truncateStr(s: string | undefined, max: number): string | undefined {
-  if (!s || s.length <= max) return s;
-  return s.slice(0, max) + TRUNC_MARK;
-}
-
-function truncateSteps(
-  steps: ExecutionStep[] | undefined,
-): ExecutionStep[] | undefined {
-  if (!steps || steps.length === 0) return steps;
-  let changed = false;
-  const next = steps.map((st) => {
-    const content = truncateStr(st.content, MAX_STEP_CHARS);
-    const output = truncateStr(st.output, MAX_STEP_CHARS);
-    const logs = st.logs
-      ? st.logs.map((l) => truncateStr(l, MAX_STEP_CHARS) ?? l)
-      : st.logs;
-    const subSteps = truncateSteps(st.subSteps);
-    if (
-      content === st.content &&
-      output === st.output &&
-      logs === st.logs &&
-      subSteps === st.subSteps
-    )
-      return st;
-    changed = true;
-    return { ...st, content: content ?? "", output, logs, subSteps };
-  });
-  return changed ? next : steps;
-}
-
-function truncateBlocks(blocks: ChatMessage["blocks"]): ChatMessage["blocks"] {
-  if (!blocks || blocks.length === 0) return blocks;
-  let changed = false;
-  const next = blocks.map((b) => {
-    if (b.type === "tool_group") {
-      const steps = truncateSteps(b.steps) ?? b.steps;
-      if (steps !== b.steps) {
-        changed = true;
-        return { ...b, steps };
-      }
-      return b;
-    }
-    if (b.type === "file_change") return b;
-    const content = truncateStr(b.content, MAX_MESSAGE_CHARS);
-    if (content === b.content) return b;
-    changed = true;
-    return { ...b, content: content ?? "" };
-  });
-  return changed ? next : blocks;
-}
-
-function collectFileChanges(
-  blocks: readonly { type: string; changes?: PendingChange[] }[],
-): PendingChange[] {
-  const byFile = new Map<string, PendingChange>();
-  for (const block of blocks) {
-    if (block.type === "file_change" && block.changes) {
-      for (const change of block.changes) {
-        if (change.fileId) byFile.set(change.fileId, change);
-      }
-    }
-  }
-  return [...byFile.values()];
-}
-
-function truncateMessage(m: ChatMessage): ChatMessage {
-  const content = truncateStr(m.content, MAX_MESSAGE_CHARS);
-  const reasoning = truncateStr(m.reasoning, MAX_REASONING_CHARS);
-  const steps = truncateSteps(m.steps);
-  const blocks = truncateBlocks(m.blocks);
-  if (
-    content === m.content &&
-    reasoning === m.reasoning &&
-    steps === m.steps &&
-    blocks === m.blocks
-  )
-    return m;
-  return { ...m, content: content ?? "", reasoning, steps, blocks };
-}
-
-// Memoized single-message row. While a reply streams in, the live content lives
-// in responseBlocks (local state) — committed messages keep stable references,
-// so React.memo lets us skip re-rendering the whole transcript (markdown
-// re-parse + text normalization) on every streamed chunk. This is the biggest
-// lever for keeping long conversations smooth.
-
-// Stable key for the "new conversation that hasn't sent a message yet" draft.
-// When no real session exists yet (currentSessionId === null), attachments and
-// typed text must still be preserved per-tab; using a fixed key lets the
-// per-session persist/restore effects work for unsent drafts too.
-const EMPTY_LINKS: LinkAttachment[] = [];
-
-// ── 终端式输入历史 ──────────────────────────────────────────────────────────
-// 空输入时按 ↑/↓ 浏览历史（像终端 readline 的 history）；localStorage 持久化、
-// 跨会话复用。记录规则见 pushInputHistory（斜杠命令不入历史）。
-const INPUT_HISTORY_KEY = "helix.inputHistory";
-const INPUT_HISTORY_MAX = 50;
-
-function loadInputHistory(): string[] {
-  try {
-    const raw = window.localStorage.getItem(INPUT_HISTORY_KEY);
-    const arr: unknown = raw ? JSON.parse(raw) : null;
-    if (Array.isArray(arr)) {
-      return arr
-        .filter((s): s is string => typeof s === "string")
-        .slice(-INPUT_HISTORY_MAX);
-    }
-  } catch {
-    /* 存储损坏就当空历史 */
-  }
-  return [];
-}
-
-function saveInputHistory(list: string[]): void {
-  try {
-    window.localStorage.setItem(INPUT_HISTORY_KEY, JSON.stringify(list));
-  } catch {
-    /* localStorage 不可用时历史不持久化，不影响输入 */
-  }
-}
-
-function PendingQueueIndicator() {
-  const sessionId = useHelixStore((s) => s.currentSessionId);
-  const q = useHelixStore(
-    (s) => (sessionId ? s.pendingQueues[sessionId] : undefined),
-  );
-  const [busy, setBusy] = useState(false);
-
-  const count = (q?.steering ?? 0) + (q?.followUp ?? 0);
-
-  const clear = useCallback(async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await sendRpc("clear_queue");
-      // clear_queue 后 pi 会回推一条 queue_update；这里先本地归零，
-      // 避免事件到达前的空档里还在显示旧数字。
-      if (sessionId) {
-        useHelixStore.getState().setPendingQueue(sessionId, {
-          steering: 0,
-          followUp: 0,
-        });
-      }
-    } catch {
-      // 排队只是提示，清不掉也不要刷错误。
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, sessionId]);
-
-  if (count <= 0) return null;
-  return (
-    <button
-      type="button"
-      onClick={() => void clear()}
-      data-tip={
-        q && q.steering > 0 && q.followUp > 0
-          ? `方向 ${q.steering} / 后续 ${q.followUp}，点击清空`
-          : q && q.steering > 0
-            ? `${q.steering} 条方向消息，点击清空`
-            : `${q?.followUp ?? 0} 条后续消息，点击清空`
-      }
-      className="shrink-0 h-7 px-2 rounded-lg flex items-center gap-1 text-amber-600 dark:text-amber-400 hover:bg-amber-400/15 transition-colors"
-    >
-      <span className="size-1.5 rounded-full bg-amber-500 animate-pulse" />
-    </button>
-  );
-}
-
-// 忙时行为两档：决定「正在跑时按 Enter」把这条消息怎么处理。
-//  - steer = 插话：等当前工具调用结束、下一次 LLM 调用前注入
-//  - followUp = 排队：本轮完全跑完后投递
-const BUSY_BEHAVIOR_OPTIONS = [
-  {
-    value: "steer" as const,
-    label: "插话",
-    tip: "等当前工具调用结束、下一次 LLM 调用前注入",
-    icon: MessageSquarePlus,
-  },
-  {
-    value: "followUp" as const,
-    label: "排队",
-    tip: "等本轮完全跑完再投递",
-    icon: ListChecks,
-  },
-];
-
-export function BusyBehaviorSelector({
-  compact = false,
-}: {
-  compact?: boolean;
-}) {
-  const behavior = useHelixStore((s) => s.busyBehavior);
-  const setBusy = useHelixStore((s) => s.setBusyBehavior);
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null);
-
-  // portal 到 body + fixed 定位：弹层放进带 backdrop-filter 的输入卡时，
-  // WebView2 分数缩放 (125%/150% DPI) 会触发合成 bug——背景不绘制。定位与
-  // 视口顶 clamp 规则同模型下拉。
-  const computePos = useCallback(() => {
-    const r = ref.current?.getBoundingClientRect();
-    if (!r) return null;
-    const bottom0 = window.innerHeight - r.top + 8;
-    const panelH = panelRef.current?.getBoundingClientRect().height ?? 0;
-    const bottom =
-      panelH > 0
-        ? Math.min(bottom0, Math.max(8, window.innerHeight - panelH - 8))
-        : bottom0;
-    return { left: Math.round(r.left), bottom: Math.round(bottom) };
-  }, []);
-
-  const openMenu = () => {
-    setOpen((v) => !v);
-    // 首帧同步算位（面板未挂载，clamp 由下方 effect 补）。
-    setPos(computePos());
-  };
-
-  // 外点关闭：portal 面板不在外壳 ref 树内，两个 ref 都要查。
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (
-        !ref.current?.contains(e.target as Node) &&
-        !panelRef.current?.contains(e.target as Node)
-      )
-        setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
-
-  // 跟随：scroll/resize 重算位置，ResizeObserver 补面板首帧的视口顶 clamp。
-  useEffect(() => {
-    if (!open) {
-      setPos(null);
-      return;
-    }
-    const update = () => {
-      const next = computePos();
-      if (next)
-        setPos((prev) =>
-          prev && prev.left === next.left && prev.bottom === next.bottom
-            ? prev
-            : next,
-        );
-    };
-    update();
-    let ro: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined" && panelRef.current) {
-      ro = new ResizeObserver(update);
-      ro.observe(panelRef.current);
-    }
-    window.addEventListener("scroll", update, true);
-    window.addEventListener("resize", update);
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener("scroll", update, true);
-      window.removeEventListener("resize", update);
-    };
-  }, [open, computePos]);
-
-  const cur = BUSY_BEHAVIOR_OPTIONS.find((o) => o.value === behavior);
-
-  return (
-    <div className="relative shrink-0" ref={ref}>
-      <button
-        type="button"
-        onClick={openMenu}
-        className="flex items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 text-muted-foreground hover:text-foreground hover:bg-muted/50"
-      >
-        <ListOrdered className="size-3.5 shrink-0" />
-        {!compact && (
-          <span className="truncate">{cur?.label ?? "插话"}</span>
-        )}
-        <ChevronDown className="size-3" />
-      </button>
-      {open &&
-        pos &&
-        createPortal(
-          <div
-            ref={panelRef}
-            style={{ position: "fixed", left: pos.left, bottom: pos.bottom }}
-            className="w-[260px] bg-card rounded-lg border border-border/40 shadow-xl py-0.5 z-50 animate-scale-in"
-          >
-            {BUSY_BEHAVIOR_OPTIONS.map((o) => {
-              const Icon = o.icon;
-              const active = behavior === o.value;
-              return (
-                <button
-                  key={o.value}
-                  type="button"
-                  onClick={() => {
-                    setBusy(o.value);
-                    setOpen(false);
-                  }}
-                  className={`w-full flex items-start gap-2 px-2 py-1 text-left hover:bg-muted transition-colors ${active ? "bg-primary/5" : ""}`}
-                >
-                  <div className="mt-0.5 shrink-0 w-5 h-5 rounded-full bg-muted flex items-center justify-center">
-                    <Icon className="size-3 text-foreground/70" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="ui-text-sm2 font-medium text-foreground leading-tight">
-                      {o.label}
-                    </div>
-                    <div className="text-[calc(var(--helix-transcript-size)*0.78)] text-muted-foreground leading-snug">
-                      {o.tip}
-                    </div>
-                  </div>
-                  {active && (
-                    <div className="mt-0.5 shrink-0">
-                      <Check className="size-3.5 text-primary" />
-                    </div>
-                  )}
-                </button>
-              );
-            })}
-          </div>,
-          document.body,
-        )}
-    </div>
-  );
-}
 
 function AgentFlowPanelImpl() {
   const currentSessionId = useHelixStore((s) => s.currentSessionId);
@@ -1160,6 +333,8 @@ function AgentFlowPanelImpl() {
   // 新对话屏的「选择项目」芯片（只在新对话屏渲染，见 renderProjectChip 的调用处）。
   const [showFolderDropdown, setShowFolderDropdown] = useState(false);
   const folderDropdownRef = useRef<HTMLDivElement>(null);
+  // 新对话屏分支芯片旁的「+」按钮直接唤起 BranchPicker 的新建分支输入态。
+  const branchPickerRef = useRef<BranchPickerHandle>(null);
 
   // 全局隧道状态（由 useRemoteTunnelReconcile 现查后端 tunnel status 后写 store；
   // 挂在 helix-layout，宿主永不卸载）。双通道之后这里**不读它**——它只回答
@@ -1281,8 +456,11 @@ function AgentFlowPanelImpl() {
       prev.filter((p) => !isPendingHere(p.sessionId)),
     );
   // Inline notices for automatic context compression events (shown inside transcript).
+  // anchorMessageId = 压缩发生时本会话的最后一条消息：渲染时把提示固定在该消息
+  // 之后，而不是永远 append 到末尾（那样后续消息会把压缩点冲掉，看起来像是
+  // 「压缩提示总在最下面」）。
   const [autoCompressNotices, setAutoCompressNotices] = useState<
-    Array<{ id: string; ts: number; text: string }>
+    Array<{ id: string; ts: number; text: string; anchorMessageId?: string }>
   >([]);
   // 扩展播报（pi 的 extension_ui_request{method:"notify"}）。网关把 notify /
   // setStatus / setWidget 统一归到 model/warning 这条兜底通道（见 pi_gateway.rs
@@ -1920,15 +1098,25 @@ function AgentFlowPanelImpl() {
       items.push({ kind: "message", msg: truncateMessage(sessionMessages[i]) });
       pushChanges(i);
     }
-    // 自动压缩事件以居中状态行的形式插入对话流末尾（带 emphasis 标记，
-    // 渲染时用压缩专属的闪光动画，与扩展播报的普通状态行区分）。
+    // 自动压缩事件以居中状态行插入对话流，锚定到压缩发生时的那条消息之后
+    // ——后续新消息不会把它顶到底部，用户能看到「压缩发生在哪一段」。
+    // 旧记录没有 anchorMessageId，退化为 append 到末尾（行为不变）。
     for (const notice of autoCompressNotices) {
-      items.push({
+      const anchorIndex = notice.anchorMessageId
+        ? items.findIndex(
+            (item) =>
+              item.kind === "message" &&
+              item.msg.id === notice.anchorMessageId,
+          )
+        : -1;
+      const status: DisplayItem = {
         kind: "status",
         id: notice.id,
         text: notice.text,
         emphasis: "compress",
-      });
+      };
+      if (anchorIndex >= 0) items.splice(anchorIndex + 1, 0, status);
+      else items.push(status);
     }
     // 压缩完成提示以 WorkBuddy 风格的 inline divider 插入对话流。锚定到压缩后
     // 的最后一条消息之后，后续新消息不会把该时间点往上顶。
@@ -3063,7 +2251,7 @@ function AgentFlowPanelImpl() {
   const computeModelDropdownPos = useCallback(() => {
     const r = modelDropdownRef.current?.getBoundingClientRect();
     if (!r) return null;
-    const PANEL_W = 176; // w-44
+    const PANEL_W = 224; // w-56（含内联思考强度滑杆）
     const FLYOUT_W = 264; // w-64 + pr-1
     const left = Math.round(r.right - PANEL_W);
     let bottom = Math.round(window.innerHeight - r.top + 8);
@@ -3355,7 +2543,7 @@ function AgentFlowPanelImpl() {
       "选择模型";
     return (
       <>
-        <div className="relative min-w-0 max-w-[240px]" ref={modelDropdownRef}>
+        <div className="relative min-w-0 max-w-[240px] shrink" ref={modelDropdownRef}>
           <button
             type="button"
             onClick={() => {
@@ -3368,7 +2556,7 @@ function AgentFlowPanelImpl() {
               }
               setShowModelDropdown(!showModelDropdown);
             }}
-            className="flex w-full items-center justify-between gap-1.5 min-w-0 px-2.5 h-8 rounded-xl ui-text-sm2 transition-all duration-200 text-muted-foreground hover:text-foreground hover:bg-muted/50"
+            className="flex w-full items-center justify-between gap-1.5 min-w-0 whitespace-nowrap px-2.5 h-8 rounded-xl ui-text-sm2 transition-all duration-200 text-muted-foreground hover:text-foreground hover:bg-muted/50"
             data-tip={(() => {
               // 供应商必须跟「显示的模型」同源：本对话有专属模型时用
               // 该覆盖值的 provider（选择时就已解析），只有回落全局默认时才用
@@ -3409,7 +2597,7 @@ function AgentFlowPanelImpl() {
                   left: modelDropdownPos.left,
                   bottom: modelDropdownPos.bottom,
                 }}
-                className="w-44 overflow-visible rounded-xl border border-border/40 bg-card shadow-xl z-50 animate-scale-in"
+                className="w-56 overflow-visible rounded-xl border border-border/40 bg-card shadow-xl z-50 animate-scale-in"
               >
               {/* 面板高度自适应 —— 不设 max-h，否则内部滚动容器会把弹出
                   的二级菜单裁掉（CSS spec：overflow-y:auto 会把
@@ -3562,6 +2750,13 @@ function AgentFlowPanelImpl() {
                     </div>
                   );
                 })}
+              </div>
+              <div className="border-t border-border/30">
+                <ReasoningEffortControl
+                  inline
+                  value={reasoningEffort}
+                  onChange={(v) => storeActions.setReasoningEffort(v)}
+                />
               </div>
               <div className="border-t border-border/30 pt-0.5">
                   <button
@@ -4009,89 +3204,6 @@ function AgentFlowPanelImpl() {
     [storeActions],
   );
 
-  // 新对话屏的「选择项目」芯片。**只在新对话屏渲染**：一条正在进行的对话已经绑
-  // 定了一个 cwd（resume 以 jsonl 头部的 cwd 为准），在对话里切项目只会让「界面
-  // 显示的项目」和「这条对话实际干活的项目」分家 —— 要换项目就新建对话。
-  //
-  // 芯片显示的是**本对话**的项目（`projectWorkDir`），不是隧道状态：远程草稿
-  // （从侧边栏远程行「新建对话」进来）显示那台服务器，本地草稿显示所选目录。
-  //
-  // 下拉里**不列已有项目**（芯片自己就是当前项目，再列一遍是第二份真相；已存
-  // 远程服务器列在侧边栏「项目」里）：只有两个动作 —— 挑一个本机目录、加一台远程
-  // 项目。
-  const chipRemoteKey = parseRemoteWorkDir(projectWorkDir);
-  const chipService = chipRemoteKey
-    ? findServiceByRemoteWorkDir(externalServices, projectWorkDir)
-    : null;
-  const renderProjectChip = () => (
-    <div className="relative" ref={folderDropdownRef}>
-      <button
-        type="button"
-        onClick={() => setShowFolderDropdown((v) => !v)}
-        className="flex items-center gap-1.5 px-2 py-1 rounded-lg ui-text-sm2 text-foreground/60 hover:text-foreground hover:bg-muted/40 transition-colors"
-        data-tip="选择项目目录"
-      >
-        {chipRemoteKey ? (
-          <Server className="size-3.5 shrink-0 text-emerald-500" />
-        ) : (
-          <Folder className="size-3.5 shrink-0 text-amber-500" />
-        )}
-        <span
-          className="max-w-[160px] truncate"
-          title={
-            chipRemoteKey
-              ? `agent 在远端：${chipRemoteKey.targetKey}/${chipRemoteKey.remotePath ?? "home"}`
-              : (projectWorkDir ?? "")
-          }
-        >
-          {chipRemoteKey
-            ? chipService
-              ? remoteProjectLabel(chipService)
-              : chipRemoteKey.targetKey
-            : projectWorkDir
-              ? projectWorkDir.split(/[\\/]/).pop() || projectWorkDir
-              : "选择项目"}
-        </span>
-        <ChevronDown className="size-3 opacity-60" />
-      </button>
-      {showFolderDropdown && (
-        <div className="absolute bottom-full left-0 mb-2 w-[120px] bg-card border border-border/40 rounded-xl shadow-xl z-50 animate-scale-in p-1.5">
-          <button
-            type="button"
-            onClick={async () => {
-              setShowFolderDropdown(false);
-              if (!isElectron()) return;
-              try {
-                const dir = await electronDialog.openDirectory();
-                if (dir) await selectWorkDir(dir);
-              } catch (e) {
-                console.error("[selectWorkDir] openDirectory failed:", e);
-              }
-            }}
-            className="w-full flex items-center gap-2 px-2 py-1.5 ui-text-sm2 rounded-lg text-foreground/70 hover:bg-accent hover:text-foreground transition-colors"
-          >
-            <FolderPlus className="size-3.5 shrink-0" />
-            本地目录
-          </button>
-          {remoteAvailable() && (
-            <div className="mt-1.5 pt-1.5 border-t border-border/30">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowFolderDropdown(false);
-                  openRemoteWizard();
-                }}
-                className="w-full flex items-center gap-2 px-2 py-1.5 ui-text-sm2 rounded-lg text-foreground/70 hover:bg-accent hover:text-foreground transition-colors"
-              >
-                <Cloud className="size-3.5 shrink-0" />
-                远程项目
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
 
   // Stop running agent (accepts optional sessionId to target specific session)
   const handleStop = useCallback(
@@ -4803,7 +3915,7 @@ function AgentFlowPanelImpl() {
           stNow.remoteUnreachableCids[currentSessionId] ||
           isRemoteWorkDir(stNow.activeSessionWorkDir)
         ) {
-          const probe = await probeRemoteReachability();
+          const probe = await probeRemoteReachability(true);
           if (probe.configured && !probe.reachable) {
             useHelixStore
               .getState()
@@ -6916,6 +6028,15 @@ function AgentFlowPanelImpl() {
                     // 手动 /compact 有自己的分隔线（带压缩前后 token 对比），这里
                     // 只补 in-run 自发压缩的可见提示。
                     if (u && !u.aborted && u.reason !== "manual") {
+                      // 锚点取压缩发生时本会话的最后一条消息：压缩在工具循环中
+                      // 触发，此刻这条就是「压缩前最后落盘的消息」，提示贴它后面
+                      // 才表示压缩点。draft 期消息不带 sessionId，按 activeSessionId
+                      // 过滤不到时退化为 undefined（渲染侧 append 到末尾）。
+                      const chatMessagesNow =
+                        useHelixStore.getState().chatMessages;
+                      const anchorMessage = [...chatMessagesNow]
+                        .reverse()
+                        .find((m) => m.sessionId === activeSessionId);
                       setAutoCompressNotices((prev) => {
                         const last = prev[prev.length - 1];
                         // 只挡同一时刻的重复帧；后续再压缩还要再提示一次。
@@ -6926,6 +6047,7 @@ function AgentFlowPanelImpl() {
                             id: generateId(),
                             ts: Date.now(),
                             text: "上下文已自动压缩",
+                            anchorMessageId: anchorMessage?.id,
                           },
                         ];
                       });
@@ -8984,6 +8106,11 @@ function AgentFlowPanelImpl() {
         runCompleted = true;
         const sid = activeSessionId;
         if (sid) {
+          // 「上下文压缩」动画行只由 compaction_end 清除。压缩帧丢失 / run 在
+          // 压缩途中被中止时，compaction_start 打上的忙标记就永远不会撤，
+          // 动画行于是「一直显示上下文压缩」。这一轮已经结束，UI 侧不可能
+          // 还有压缩在进行 —— 兜底按本轮会话键清掉（不碰其它会话的压缩态）。
+          useHelixStore.getState().clearCompressionBusyForSession(sid);
           // Keep the estimated value until the provider's usage frame replaces it;
           // clearing here could make the context ring briefly fall back to the old
           // snapshot while the backend is still flushing usage_prompt_complete.
@@ -9865,113 +8992,27 @@ function AgentFlowPanelImpl() {
 
   // 发送队列卡片：渲染在输入框**上方**（卡片之外），不是塞进输入框里面。
   // 模型还在思考时发出的消息排在这里，可编辑 / 删除 / 立即发送。
-  const renderQueueList = () => {
-    if (inputQueue.length === 0) return null;
-    return (
-      <div className="mb-1.5 flex flex-col gap-1.5 max-h-48 overflow-y-auto">
-        {inputQueue.map((item) => {
-          const editing = editingQueueId === item.id;
-          return (
-            <div
-              key={item.id}
-              className="flex items-center gap-3 rounded-xl border border-border/30 bg-muted/20 px-3 py-2.5"
-            >
-              <ListChecks className="size-4 shrink-0 text-muted-foreground/70" />
-              {editing ? (
-                <div className="flex-1 min-w-0">
-                  <textarea
-                    ref={editQueueRef}
-                    value={editingQueueText}
-                    onChange={(e) => {
-                      setEditingQueueText(e.target.value);
-                      const el = e.target;
-                      el.style.height = "auto";
-                      el.style.height = Math.min(el.scrollHeight, 140) + "px";
-                    }}
-                    onKeyDown={(e) => {
-                      e.stopPropagation();
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        saveQueueEdit(item.id);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        cancelQueueEdit();
-                      }
-                    }}
-                    rows={1}
-                    className="w-full resize-none bg-transparent text-[length:var(--helix-transcript-size)] leading-[1.45] break-all overflow-y-auto max-h-[140px] caret-foreground"
-                  />
-                  <p className="text-[calc(var(--helix-transcript-size)*0.7143)] text-muted-foreground/50 mt-0.5">
-                    Enter 保存 · Esc 取消
-                  </p>
-                </div>
-              ) : (
-                <p className="flex-1 min-w-0 text-[length:var(--helix-transcript-size)] whitespace-pre-wrap break-all line-clamp-3 text-foreground/90">
-                  {item.text}
-                </p>
-              )}
-              <div className="flex shrink-0 items-center gap-1.5">
-                {editing ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => saveQueueEdit(item.id)}
-                      className="flex items-center gap-1 h-7 px-2 rounded-lg text-[calc(var(--helix-transcript-size)*0.8571)] border border-primary/40 bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
-                    >
-                      <Check className="size-3" />
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      onClick={cancelQueueEdit}
-                      className="flex items-center gap-1 h-7 px-2 rounded-lg text-[calc(var(--helix-transcript-size)*0.8571)] border border-border/40 bg-muted/30 text-muted-foreground hover:bg-muted/50 transition-colors"
-                    >
-                      <X className="size-3" />
-                      取消
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => flushQueueItem(item.id)}
-                    className="flex items-center gap-1 h-7 px-2 rounded-lg text-[calc(var(--helix-transcript-size)*0.8571)] border border-orange-400/40 bg-orange-500/10 text-orange-500 hover:bg-orange-500/20 transition-colors"
-                  >
-                    <Send className="size-3" />
-                    {busyBehavior === "steer" ? "立即插话" : "立即排队"}
-                    <span className="opacity-60">(不停)</span>
-                  </button>
-                )}
-                {!editing && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingQueueId(item.id);
-                      setEditingQueueText(item.text);
-                    }}
-                    className="flex items-center gap-1 h-7 px-2 rounded-lg text-[calc(var(--helix-transcript-size)*0.8571)] border border-border/40 bg-muted/30 text-muted-foreground hover:bg-muted/50 transition-colors"
-                  >
-                    <Pencil className="size-3" />
-                    编辑
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (editingQueueId === item.id) setEditingQueueId(null);
-                    storeActions.dequeueInput(queueSessionKey, item.id);
-                  }}
-                  className="flex items-center gap-1 h-7 px-2 rounded-lg text-[calc(var(--helix-transcript-size)*0.8571)] border border-border/40 bg-muted/30 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
-                >
-                  <Trash2 className="size-3" />
-                  删除
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
+  const renderQueueList = () => (
+    <QueueList
+      items={inputQueue}
+      editingId={editingQueueId}
+      editingText={editingQueueText}
+      editRef={editQueueRef}
+      flushLabel={busyBehavior === "steer" ? "立即插话" : "立即排队"}
+      onTextChange={setEditingQueueText}
+      onSave={saveQueueEdit}
+      onCancel={cancelQueueEdit}
+      onFlush={flushQueueItem}
+      onStartEdit={(item) => {
+        setEditingQueueId(item.id);
+        setEditingQueueText(item.text);
+      }}
+      onDelete={(id) => {
+        if (editingQueueId === id) setEditingQueueId(null);
+        storeActions.dequeueInput(queueSessionKey, id);
+      }}
+    />
+  );
 
   const renderChatInput = ({
     isEmpty,
@@ -10484,11 +9525,13 @@ function AgentFlowPanelImpl() {
           </div>
         )}
 
-        {/* Input toolbar — 左：上传/审批/排队/上下文 · 右：模型·推理、发送 */}
-        <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-2.5 flex-wrap">
+        {/* Input toolbar — 左：上传/审批/排队/上下文 · 右：模型（含推理强度）、发送。
+            不 flex-wrap：长模型名挤爆第一行时右侧整组会被甩到第二行，
+            输入框看着像两行。右侧改成 min-w-0 flex-1，模型名自己出省略号。 */}
+        <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-2.5">
           {isEmpty ? (
             <>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   onClick={() => uploadFileInputRef.current?.click()}
@@ -10508,7 +9551,7 @@ function AgentFlowPanelImpl() {
                   onChange={handleFileSelect}
                 />
               </div>
-              <div className="flex items-center gap-1.5 min-w-0 shrink flex-wrap justify-end gap-y-1">
+              <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
                 {hasApiKey ? (
                   renderModelSelector(compact)
                 ) : (
@@ -10520,10 +9563,6 @@ function AgentFlowPanelImpl() {
                     设置模型
                   </button>
                 )}
-                <ReasoningEffortControl
-                  value={reasoningEffort}
-                  onChange={(v) => storeActions.setReasoningEffort(v)}
-                />
                 {!compact && <PendingQueueIndicator />}
                 <button
                   type="button"
@@ -10539,7 +9578,7 @@ function AgentFlowPanelImpl() {
                     pendingFiles.length === 0 &&
                     pendingLinks.length === 0
                   }
-                  className="flex items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
+                  className="flex shrink-0 items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
                   data-tip={isBusy && !input.trim() ? "停止" : "发送"}
                 >
                   {isBusy && !input.trim() ? (
@@ -10552,7 +9591,7 @@ function AgentFlowPanelImpl() {
             </>
           ) : (
             <>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   onClick={() => uploadFileInputRef.current?.click()}
@@ -10572,12 +9611,8 @@ function AgentFlowPanelImpl() {
                   onChange={handleFileSelect}
                 />
               </div>
-              <div className="flex items-center gap-1.5 min-w-0 shrink flex-wrap justify-end gap-y-1">
+              <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
                 {hasApiKey && renderModelSelector(compact)}
-                <ReasoningEffortControl
-                  value={reasoningEffort}
-                  onChange={(v) => storeActions.setReasoningEffort(v)}
-                />
                 {!compact && <PendingQueueIndicator />}
                 <button
                   type="button"
@@ -10593,7 +9628,7 @@ function AgentFlowPanelImpl() {
                     pendingFiles.length === 0 &&
                     pendingLinks.length === 0
                   }
-                  className="flex items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
+                  className="flex shrink-0 items-center gap-1.5 px-2.5 h-8 rounded-xl ui-text-sm2 transition-colors duration-150 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/60"
                   data-tip={isBusy && !input.trim() ? "停止" : "发送"}
                 >
                   {isBusy && !input.trim() ? (
@@ -10694,15 +9729,40 @@ function AgentFlowPanelImpl() {
                     `git.status(本地目录)`，而这条对话的 agent 在远端跑，那是与
                     本次执行无关的本地分支。远程状态由芯片自己表达（云图标 +
                     服务器名）。 */}
-                <div className="flex items-center gap-1.5 mb-3 justify-start">
-                  {renderProjectChip()}
+                {/* 项目 + 分支 + 新建分支 收在同一根圆角条里（对齐参考截图的
+                    顶栏样式：[☁ brand ⌄] [⎇ feature/… ⌄] [+]）。 */}
+                <div className="mt-2 flex items-center gap-0.5 w-full rounded-t-lg bg-muted/50 border border-border/25 border-b-0 px-1.5 pt-1 pb-1">
+                  <ProjectChip
+                    projectWorkDir={projectWorkDir}
+                    externalServices={externalServices}
+                    open={showFolderDropdown}
+                    onToggle={() => setShowFolderDropdown((v) => !v)}
+                    onClose={() => setShowFolderDropdown(false)}
+                    onSelectDir={selectWorkDir}
+                    onOpenRemoteWizard={openRemoteWizard}
+                    dropdownRef={folderDropdownRef}
+                  />
                   {!conversationIsRemote && gitAvailable && currentBranch && (
-                    <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[calc(var(--helix-transcript-size)*0.7857)] text-blue-600 dark:text-blue-400 bg-blue-500/10 shrink-0">
-                      <GitBranch className="size-3" />
-                      <span className="max-w-[120px] truncate">
-                        {currentBranch}
-                      </span>
-                    </span>
+                    <>
+                      <span className="h-3.5 w-px bg-border/40 mx-0.5" />
+                      <BranchPicker
+                        ref={branchPickerRef}
+                        workDir={selectedWorkDir}
+                        currentBranch={currentBranch}
+                        onBranchChange={(b) => setCurrentBranch(b)}
+                        drop="up"
+                        compact
+                        className="!bg-transparent !px-1.5 !py-0.5 ui-text-sm2"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => branchPickerRef.current?.openCreate()}
+                        className="p-1 rounded-lg text-foreground/40 hover:text-foreground hover:bg-accent/60 transition-colors shrink-0"
+                        data-tip="新建分支"
+                      >
+                        <Plus className="size-3.5" />
+                      </button>
+                    </>
                   )}
                 </div>
 

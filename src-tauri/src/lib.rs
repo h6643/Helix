@@ -38,6 +38,7 @@ pub mod pi_gateway_test_hooks {
 mod profile;
 mod proxy;
 mod remote_connect;
+mod remote_extensions;
 mod remote_mirror;
 mod scheduled_tasks;
 mod security;
@@ -433,7 +434,6 @@ pub fn run() {
             // app
             app::get_info,
             app::get_sessions_dir,
-            app::helix_trace,
             app::get_workspace_default_dir,
             app::get_status,
             app::helix_update,

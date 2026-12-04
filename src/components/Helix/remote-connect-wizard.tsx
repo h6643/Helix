@@ -5,9 +5,10 @@
  *
  *   ① 服务器信息  →  ② 连接体检  →  ③ 选择远端目录
  *
- * 第 2 步**只读**（一次 SSH 往返查 node/pi），第 3 步选定目录后才真正调用
- * `remote_connect`（scp bridge + 起 node + 本机隧道 + 写 pi.remote_rpc/remote_cwd
- * + 重启网关）。这样整趟流程网关只重启一次 —— 反过来（先连上再改目录）会连
+ * 第 2 步**只读**（一次 SSH 往返查平台/tar，不下载不上传），第 3 步选定目录后
+ * 才真正调用 `remote_connect`（上传随包 runtime + 起 bridge + 本机隧道 +
+ * 写 pi.remote_rpc/remote_cwd + 重启网关）。这样整趟流程网关只重启一次 ——
+ * 反过来（先连上再改目录）会连
  * 切两次远程模式，把正在跑的对话打断两回。
  *
  * 挂载：全局单例，挂在 helix-layout。入口只负责 `openRemoteWizard()`，
@@ -264,15 +265,30 @@ function WizardBody() {
     if (!cwd) return;
     setConnecting(true);
     setConnErr(null);
-    try {
-      await connectRemoteProject(
-        target,
-        cwd,
-        // 连接即镜像：本机配置的供应商自动写进远端 models.json（见
-        // remote_mirror.rs；远端同名 provider 跳过不覆盖）。
-        prepareRemoteMirror(target),
-      );
-      if (resolvedId) {
+      try {
+        const res = await connectRemoteProject(
+          target,
+          cwd,
+          // 连接即镜像：把本机配置的供应商自动写到远端 models.json（见
+          // remote_mirror.rs；远端同步 provider 的旧逻辑已废弃，这里是唯一入口）
+          prepareRemoteMirror(target),
+        );
+        // 连接成功但降级项（扩展被回滚 / 镜像失败）不能让用户毫无察觉。
+        const notices: string[] = [];
+        if (res.extensionError) notices.push(res.extensionError);
+        if (res.extensions?.failed?.length) {
+          notices.push(`扩展镜像失败: ${res.extensions.failed.join("; ")}`);
+        }
+        if (res.mirrorError) notices.push(`供应商镜像失败: ${res.mirrorError}`);
+        if (notices.length) {
+          useHelixStore.getState().showToast({
+            type: "warning",
+            title: "远程已连接，但有部分内容未同步",
+            description: notices.join("\n"),
+            duration: 8000,
+          });
+        }
+        if (resolvedId) {
         await updateExternalService(resolvedId, { remotePath: cwd });
       }
       bump();
@@ -480,19 +496,37 @@ function WizardBody() {
                 failText={pfErr ?? ""}
               />
               <CheckRow
-                label="node"
+                label="平台"
                 busy={pfBusy && !pf}
-                ok={!!pf?.node_path}
-                detail={pf?.node_path ? `${pf.node_version} — ${pf.node_path}` : ""}
-                failText={pf ? "远端没有 node，bridge 起不来" : ""}
+                ok={!!pf?.os && !!pf?.arch}
+                detail={pf ? `${pf.os}/${pf.arch} · ${pf.uname}` : ""}
+                failText={pf ? "平台不受支持" : ""}
               />
               <CheckRow
-                label="pi"
+                label="解包工具"
                 busy={pfBusy && !pf}
-                ok={!!(pf?.pi_path || pf?.pi_cli_js)}
-                detail={pf?.pi_path || pf?.pi_cli_js || ""}
-                failText={pf ? "远端没找到 pi（装好后重新检测）" : ""}
+                ok={!!pf?.tar_path}
+                detail={pf?.tar_path || ""}
+                failText={pf ? "远端没有 tar，无法解压 runtime" : ""}
               />
+              <CheckRow
+                label="随包 runtime"
+                busy={pfBusy && !pf}
+                ok={!!pf}
+                detail={
+                  pf
+                    ? pf.runtime_installed
+                      ? "已安装，本次连接直接复用"
+                      : `连接时安装 Node ${pf.node_version} + pi`
+                    : ""
+                }
+                failText=""
+              />
+              {pf?.warning && (
+                <p className="rounded-lg bg-muted/40 px-2.5 py-1.5 text-[calc(var(--helix-transcript-size)*0.8571)] text-muted-foreground">
+                  {pf.warning}
+                </p>
+              )}
               {pf?.error && <ErrorLine text={pf.error} />}
               {pfErr && !pf && (
                 <ErrorLine text={`SSH 连接失败：${pfErr}`} />

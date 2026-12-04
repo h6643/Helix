@@ -46,7 +46,7 @@ pub struct MirrorReport {
 ///
 /// `stdin` 有内容时用管道喂进去：models.json 可能几十 KB，塞进命令行会撞 argv
 /// 上限，而且 JSON 里的引号/换行经 shell 转义后极易变形。
-fn ssh_run(
+pub(crate) fn ssh_run(
     host: &str,
     port: u32,
     username: &str,

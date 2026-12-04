@@ -84,7 +84,16 @@ function isOccluded(
   ];
   const pointHit = points.some(([x, y]) => {
     const top = document.elementFromPoint(x, y);
-    return !top || !el.contains(top);
+    // 内容区是原生子窗口的**空占位 div**：真网页在另一条原生窗口里，这块 DOM
+    // 通常只有 display:none 的 canvas。elementFromPoint 打上去命中的往往是某个
+    // 透明的 fixed 布局层 / portal 容器，旧写法 `!el.contains(top)` 会把这种
+    // 正常情况误判成「被浮层盖住」→ occluded 恒 true → visible 恒 false →
+    // open 落地后窗口永远停在 1x1 hidden（诊断日志实测：open 之后再无任何
+    // visible=true 的 set_rect，拖一下分隔条让 resizing 跳过本判定才显示）。
+    // 只认「命中真正的浮层候选（或其子节点）」；全屏覆盖页另有
+    // data-helix-overlay 兜底，不依赖这里的采样。
+    if (!top || el.contains(top)) return false;
+    return occluders.some((o) => o === top || o.contains(top));
   });
   if (pointHit) return true;
   for (const node of occluders) {
@@ -396,6 +405,11 @@ export function BrowserView({
   const appliedRef = useRef("");
   const [error, setError] = useState("");
   const contentRef = useRef<HTMLDivElement | null>(null);
+  // 「强制重推一次几何」的入口，由下方几何同步 effect 赋值。子窗口是异步建的
+  // （browser_webview_open 在 tokio 线程池，建完才登记窗口），open 落地那一刻
+  // 必须重推一次 set_rect：此前那一帧判出的 visible=false 会被 lastKey 记住，
+  // 之后再没有几何变化时兜底也是同 key 直接短路，窗口就一直停在 hidden。
+  const forceGeomSyncRef = useRef<() => void>(() => {});
   // 拖宽时的补边画布（见几何同步里的 layoutShimmer）；平时 display:none。
   const shimmerRef = useRef<HTMLCanvasElement | null>(null);
   // 覆盖页（渠道中心等）打开时的页面替身：原生子窗口必须给 DOM 浮层让路，但不
@@ -484,10 +498,16 @@ export function BrowserView({
       if (!u) return;
       if (native) {
         setBusy(true);
-        void call("browser_webview_open", { url: u }).catch((e: unknown) => {
-          setBusy(false);
-          setError(String((e as { message?: string })?.message ?? e ?? "无法打开浏览器视图"));
-        });
+        void call("browser_webview_open", { url: u })
+          // 窗口真正建好之后强制重推几何：在此之前发出的 set_rect 要么拿
+          // 「窗口不存在」失败、要么是在面板还没展开时判出的 visible=false，
+          // 两者都会让窗口停在「1x1 + 屏幕外 + hidden」。不等这一次唤醒，
+          // 就只能靠拖一下侧栏改变几何 key 才显示。
+          .then(() => forceGeomSyncRef.current())
+          .catch((e: unknown) => {
+            setBusy(false);
+            setError(String((e as { message?: string })?.message ?? e ?? "无法打开浏览器视图"));
+          });
       }
     },
     [native, call, setBusy],
@@ -512,6 +532,7 @@ export function BrowserView({
     // 藏起来的页：推一次「不可见」让原生子窗口立刻让路，然后彻底停手。
     // 不推这一下会出现「切到「更改」面，网页还浮在上面」。
     if (!active) {
+      forceGeomSyncRef.current = () => {};
       const off = requestAnimationFrame(() => {
         const node = contentRef.current;
         if (!node || !loadedRef.current) return;
@@ -671,7 +692,17 @@ export function BrowserView({
       });
     };
 
-    const schedule = () => {
+    // force=true：连遮挡结论一起作废重算。遮挡结论缓存在 lastOccluded 里，
+    // 而让它失效的 MutationObserver 只观察 body 直属节点/属性 ——浮层（toast、
+    // 下拉、命令面板）都渲染在 #root 内部，它们消失时 MO 收不到通知。于是
+    // 「打开瞬间被浮层判为遮挡」会永久粘住 visible=false，只有拖拽改变几何
+    // key（或 resizing=true 跳过遮挡判定）才把窗口唤回来。兜底 tick 强制重算
+    // 后最多 1.5s 自愈。
+    const schedule = (force = false) => {
+      if (force) {
+        occluders = null;
+        occlusionDirty = true;
+      }
       if (frame) return;
       frame = requestAnimationFrame(push);
     };
@@ -700,7 +731,9 @@ export function BrowserView({
       subtree: false,
     });
 
-    const ro = new ResizeObserver(schedule);
+    // 不能把 schedule 直接交给 ResizeObserver：它会收到 (entries, observer)，
+    // truthy 的 entries 会被当成 force=true。
+    const ro = new ResizeObserver(() => schedule());
     if (contentRef.current) ro.observe(contentRef.current);
 
     const onWindowChange = () => schedule();
@@ -710,12 +743,40 @@ export function BrowserView({
       capture: true,
       passive: true,
     });
-    const fallback = setInterval(schedule, SYNC_FALLBACK_MS);
+    const fallback = setInterval(() => schedule(true), SYNC_FALLBACK_MS);
+    // open 回执落地时强制把窗口摆出来一次（见 applyUrl 的 .then）。为什么不能
+    // 只靠 schedule(true) 重算遮挡：重算后 occluded 若仍判 true，key 里的 visible
+    // 位不变 → 被 `key === lastKey` 短路 → 一条 IPC 都不发，窗口永远停在 1x1
+    // hidden（诊断日志实测：open 之后再无任何正常 set_rect）。open 本身就是
+    // 「明确要打开这一页」，这里直接按面板矩形推一次 visible:true 保证它出现；
+    // 真浮层的让路交给后续 MO + 常规 push —— isOccluded 已收紧，不会再拿
+    // 内容区上方的透明布局层当浮层。
+    forceGeomSyncRef.current = () => {
+      const node = contentRef.current;
+      if (!node || !loadedRef.current) return;
+      const r = node.getBoundingClientRect();
+      if (r.width >= 1 && r.height >= 1) {
+        void call("browser_webview_set_rect", {
+          x: r.left,
+          y: r.top,
+          w: r.width,
+          h: r.height,
+          dpr: window.devicePixelRatio || 1,
+          visible: true,
+          resizing: false,
+        }).catch(() => {});
+      }
+      // 顺带让常规同步重算遮挡，处理真浮层的让路。
+      occluders = null;
+      occlusionDirty = true;
+      schedule();
+    };
     schedule();
 
     return () => {
       if (frame) cancelAnimationFrame(frame);
       clearTimeout(recaptureTimer);
+      forceGeomSyncRef.current = () => {};
       mo.disconnect();
       ro.disconnect();
       window.removeEventListener("resize", onWindowChange);

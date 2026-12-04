@@ -497,6 +497,11 @@ pub struct PiInstance {
     /// running, so the frontend card must stay "running" until the child's
     /// terminal event arrives (entry_appended subagents:record / started).
     subagents: Mutex<HashMap<String, SubAgentRecord>>,
+    /// 已结算、但当刻投不出去的子 agent 终态结果。原实现是「跳过即丢弃」——
+    /// 子 agent 收尾的那一刻父会话只要在跑（用户刚发下一句），结果就永远进不了
+    /// 父会话的上下文，模型只能靠 UI 卡片知道。现在改为排队，父一空闲就补投，
+    /// 见 [`flush_pending_injections`]。
+    pending_inject: Mutex<std::collections::VecDeque<PendingInjection>>,
     /// `/context` 探针闩：`Some` 时把 pi-cc-extensions 的 context 报告 notify
     /// 收进缓冲（不当成 warning 抛给前端），见 [`pi_context_report_parts`]。
     /// 闩是**每实例**的：别的实例的 notify 不该被这里吞掉。
@@ -522,13 +527,34 @@ struct SubAgentRecord {
     /// acknowledged or foreground result delivered). The terminal record
     /// alone is authoritative for completion.
     tool_returned: bool,
+    /// True only for `run_in_background` spawns — the parent tool call got a
+    /// "started in background" ack and the child's real result arrives later
+    /// through the terminal record. That is the ONLY case needing a relay back
+    /// into the parent's context: a foreground child's result is already the
+    /// tool result the model just read, so relaying it again would make the
+    /// parent announce the same thing twice and burn a turn.
+    background: bool,
     /// Terminal status from the extension (completed / failed / …). Absent
     /// while the child still runs.
     status: Option<String>,
-    /// Set once the child's terminal result has been auto-injected back into
-    /// the parent session as a new prompt. Guards against re-injection when a
-    /// resume/re-arm re-arms the record and it goes terminal again.
+    /// Claimed once the child's terminal result has been accepted for relay —
+    /// either already dispatched, or parked in `pending_inject` waiting for the
+    /// parent to go idle. Guards against re-injection when a resume/re-arm
+    /// re-arms the record and it goes terminal again.
     injected: bool,
+}
+
+/// 一条等着转达给父会话的子 agent 终态结果。既能立刻投递
+/// （[`deliver_injection`]），也能在父忙时先排队（`PiInstance::pending_inject`）。
+struct PendingInjection {
+    /// 扩展侧的 agent id，只用于日志定位失败的那一条。
+    agent_id: String,
+    /// 子任务目标（父 Agent 调用的 description），写进转达文本让父知道是哪一条。
+    goal: String,
+    /// 归一后的终态：`completed` / `failed`。只有这两个会排队。
+    status: String,
+    /// 已截断/兜底过的结果正文（失败时是错误信息）。
+    summary: String,
 }
 
 impl PiInstance {
@@ -569,6 +595,7 @@ impl PiInstance {
             last_assistant_thinking: Mutex::new(String::new()),
             last_assistant_error: Mutex::new(String::new()),
             subagents: Mutex::new(HashMap::new()),
+            pending_inject: Mutex::new(std::collections::VecDeque::new()),
             context_probe: Mutex::new(None),
             context_cmd_state: std::sync::atomic::AtomicI8::new(0),
             context_cmd_checked_ms: std::sync::atomic::AtomicU64::new(0),
@@ -670,7 +697,6 @@ impl PiInstance {
         }
         self.turn_gate_until_ms
             .store(now_ms() + TURN_GATE_MS, Ordering::SeqCst);
-        eprintln!("[pi agent] turn gate claimed (stale turn was aborted) -> swallowing tail");
         true
     }
 
@@ -945,6 +971,21 @@ impl PiInstance {
         *self.context_window.lock().unwrap()
     }
 
+    /// Remember the context window pi reports for the **current session**
+    /// (`get_session_stats().contextUsage.contextWindow`).
+    ///
+    /// Stored in the same slot as get_state's `model.contextWindow`, and passed
+    /// back as the hint in `context_max` by `emit_usage`. That keeps the usage
+    /// ring's denominator identical to the `/context` panel's: both then use
+    /// pi's live per-session window instead of falling back to a models.json
+    /// value that can disagree (e.g. panel 111.7K/128K = 87% while the ring
+    /// showed 111.7K/256K ≈ half for the same `used`).
+    fn note_context_window(&self, window: i64) {
+        if window > 0 {
+            *self.context_window.lock().unwrap() = Some(window);
+        }
+    }
+
     /// Remember the last real context figure (see the field docs). Only
     /// overwritten by a fresh real number — never by an estimate.
     fn set_last_context_used(&self, tokens: i64) {
@@ -1045,50 +1086,12 @@ fn classify_session_error(msg: &str) -> &'static str {
     }
 }
 
-/// Recovery-path diagnostic log: `~/.pi/agent/helix-recover.log`, rotated at
-/// 1MB (one `.1` backup kept). Every spawn / resume / restore /
-/// fingerprint-recovery / session-new step lands here with a UTC timestamp —
-/// without it a failed recovery chain (resume → storedId → fingerprint →
-/// session/new) is undebuggable: the release build drops stderr and the
-/// frontend swallows the concrete errors, so "找回对话失败" has always been
-/// unreproducible after the fact. Best-effort: IO errors are silently ignored
-/// (logging must never take the gateway down), and the file matches the
-/// session jsonl filenames' UTC clock so timestamps correlate directly.
-pub(crate) fn log_spawn_diag(message: &str) {
-    use std::io::Write;
-    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_guard) = LOG_LOCK.lock() else {
-        return;
-    };
-    let Some(dir) = dirs::home_dir().map(|h| h.join(".pi/agent")) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("helix-recover.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 1_000_000 {
-            let _ = std::fs::rename(&path, dir.join("helix-recover.log.1"));
-        }
-    }
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    else {
-        return;
-    };
-    let ts = now_ms();
-    let (secs, ms) = (ts / 1000, ts % 1000);
-    let _ = writeln!(
-        f,
-        "[{:02}:{:02}:{:02}.{:03}] {}",
-        secs / 3600 % 24,
-        secs / 60 % 60,
-        secs % 60,
-        ms,
-        message
-    );
-}
+/// 诊断埋点已停用：不再写 `~/.pi/agent/helix-recover.log`。
+///
+/// 调用点保留是为了不牵动几十处生命周期分支（kill / spawn / resume / 路由
+/// / 指纹恢复）——清空函数体后它们全是 no-op。将来要恢复日志只需在这里
+/// 重新接一个 sink，不必再改调用点。
+pub(crate) fn log_spawn_diag(_message: &str) {}
 
 /// conversation → 后端 sid 的**反向**索引：`~/.pi/agent/conversation-index.json`
 ///
@@ -2165,10 +2168,6 @@ fn start_reaper() {
             }
         }
         for instance in to_reap {
-            eprintln!(
-                "[pi agent] reaping idle instance (session {})",
-                instance.key()
-            );
             instance.kill();
         }
     });
@@ -2764,7 +2763,6 @@ pub async fn send(method: &str, params: Value) -> Result<Value, String> {
             }
             let state_clone = Arc::clone(&state);
             tokio::task::spawn(async move {
-                let started = std::time::Instant::now();
                 let result = instance_for_session(&session_id, &state_clone).await;
                 if let Err(e) = result {
                     let kind = classify_session_error(&e);
@@ -2781,10 +2779,6 @@ pub async fn send(method: &str, params: Value) -> Result<Value, String> {
                     );
                     return;
                 }
-                eprintln!(
-                    "[pi agent] session prepared for {session_id} in {:?}",
-                    started.elapsed()
-                );
                 emit_helix_event(
                     "gateway.sessionPrepared",
                     &json!({ "session_id": session_id, "ok": true }),
@@ -2804,12 +2798,20 @@ pub async fn send(method: &str, params: Value) -> Result<Value, String> {
             let Some(endpoint) = remote_rpc_endpoint() else {
                 return Ok(json!({ "configured": false, "reachable": false }));
             };
-            if remote_marked_down() {
+            // `force` = 用户显式发送前的重探：冷却只是「启动路径别对关机服务器
+            // 反复尝试」的保守门，不该拦住用户主动重试。
+            let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if !force && remote_marked_down() {
                 return Ok(
                     json!({ "configured": true, "reachable": false, "cooling": true }),
                 );
             }
             let reachable = remote_endpoint_reachable(&endpoint);
+            // 强制重探且本地隧道口已恢复：清掉上一次失败留下的冷却，否则随后的
+            // spawn_process 仍会因冷却直接失败，用户会再次看到“不可达”。
+            if force && reachable {
+                clear_remote_down();
+            }
             Ok(json!({ "configured": true, "reachable": reachable, "endpoint": endpoint }))
         }
         "session/resume" => {
@@ -5844,9 +5846,13 @@ async fn context_breakdown(stats: &Value, instance: &Arc<PiInstance>) -> Result<
     // 其次 models.json 里本实例模型的条目）。全局默认模型只作最后兜底 ——
     // 旧代码把全局放第一，于是"会话覆盖成 1M 模型、全局默认是 256k 模型"时
     // 分母被解析成 256k。
-    let context_max = instance.context_max(
-        context.get("contextWindow").and_then(Value::as_i64),
-    );
+    let pi_context_window = context.get("contextWindow").and_then(Value::as_i64);
+    // 环和浮层必须共用同一个分母。浮层这里已经用 pi 的 per-session 窗口；把它
+    // 记进实例，`emit_usage`（环）下次就不会退回 models.json 里可能不一致的值。
+    if let Some(w) = pi_context_window {
+        instance.note_context_window(w);
+    }
+    let context_max = instance.context_max(pi_context_window);
     let mut context_used = context.get("tokens").and_then(Value::as_i64).unwrap_or(0);
     // True next-prompt replay size from the session file — same estimator the
     // restore-time trim uses. Cheaper than a stale 2k figure hiding a 276k
@@ -6161,6 +6167,23 @@ fn handle_line(instance: &Arc<PiInstance>, line: &str) {
                 );
             }
         }
+        "bridge_error" => {
+            // 远端 bridge 在 pi 还没起来前就能拒绝会话（cwd 不存在 / spawn 失败）。
+            // 这类帧没有 request id，原先落到 `_` 分支被当成普通事件吞掉，用户只
+            // 看到 400ms 后的 “process exited”。直接冒到前端，至少给出原因。
+            let message = message
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("远端 bridge 错误");
+            eprintln!("[pi agent] remote bridge error: {message}");
+            emit_helix_event(
+                "error",
+                &json!({
+                    "session_id": instance.current_session_id(),
+                    "message": format!("远端 bridge 错误: {message}"),
+                }),
+            );
+        }
         _ => {
             // Any pi event (stream delta, tool update, …) proves the model
             // stream is alive — heartbeat for the turn watchdog.
@@ -6189,6 +6212,178 @@ fn normalize_subagent_status(raw: &str) -> &'static str {
         // 也按终态成功处理（与前端「非 failed 即成功」的画法一致）。
         // 未知词打成 running 反而更糟：卡片会被回退成永久转圈。
         _ => "completed",
+    }
+}
+
+/// 父会话此刻能不能接一条转达：已绑定会话、没有在跑的回合、也没有待结算的
+/// 旁路回合（`turn_debt`）。
+///
+/// 这是 `pending_inject` 的投递闸门 —— 不满足就排队，而不是像旧实现那样直接
+/// 放弃。`turn_debt` 必须一起看：一个 worker 回填回合（seed history / /plan arm）
+/// 结算时 `streaming` 会短暂落回 false，但用户那一轮还排在 pi 的队列里。
+fn can_autoinject(instance: &PiInstance) -> bool {
+    instance.initialized.load(Ordering::SeqCst)
+        && !instance.streaming.load(Ordering::SeqCst)
+        && instance.turn_debt.load(Ordering::SeqCst) == 0
+        && instance.turn_waiter.lock().unwrap().is_none()
+}
+
+/// 空结果也要转达（「子 agent 什么都没说」本身是信息），否则父会话收到的是一句
+/// 悬空的前缀。超长结果按 8000 字符截断，避免把父会话的上下文一把撑爆。
+fn capped_summary(status: &str, summary: &str) -> String {
+    let text = summary.trim();
+    if text.is_empty() {
+        return if status == "failed" {
+            "（子 agent 未返回任何错误文本）".to_string()
+        } else {
+            "（子 agent 未返回任何结果文本）".to_string()
+        };
+    }
+    if text.chars().count() > 8000 {
+        format!(
+            "{}…[结果过长已截断]",
+            text.chars().take(8000).collect::<String>()
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// 拼装转达文本。
+///
+/// 这段文本会以 user 角色进入会话，模型把它当成「用户刚说的话」。所以必须
+/// ① 声明来源是系统转达、不是用户；② 把动作收窄到「转达结果」，否则后台子
+/// agent 一交付，父会话自己开一轮把旧任务接着干完（用户视角：我什么都没点，
+/// 它又在跑刚才的事）。
+///
+/// 前缀同时是界面识别符：`src/lib/session-resync.ts` 的 `GATEWAY_NOTE_PREFIX`
+/// 靠它把这条 user 记录从重开后的转录里剔除（否则系统转达会显示成「用户说的
+/// 话」）—— 改前缀要两边一起改。
+fn build_inject_text(status: &str, goal: &str, summary: &str) -> String {
+    if status == "failed" {
+        format!(
+            "【系统转达，非用户指令】你此前派发的子 agent「{goal}」已结束，但失败了，错误信息如下：\n\
+             {summary}\n\
+             请只用一到三句话把这条失败原因转达给用户，然后结束本轮。\
+             不要自行重试、不要据此继续执行之前的任务，也不要开始任何新操作；\
+             需要重试或换方案时只列出建议，等用户明确指示后再做。"
+        )
+    } else {
+        format!(
+            "【系统转达，非用户指令】你此前派发的子 agent「{goal}」已完成，结果如下：\n\
+             {summary}\n\
+             请只用一到三句话把这条结果转达给用户，然后结束本轮。\
+             不要据此继续执行之前的任务，也不要开始任何新操作；\
+             若结果明显还需要后续动作，只列出建议，等用户明确指示后再做。"
+        )
+    }
+}
+
+/// 把一条终态结果转达给父会话：发一条 fire-and-forget prompt 触发一个新回合。
+fn deliver_injection(instance: &Arc<PiInstance>, item: PendingInjection) {
+    let inject_text = build_inject_text(&item.status, &item.goal, &item.summary);
+    let instance_clone = Arc::clone(instance);
+    let agent_id_clone = item.agent_id.clone();
+    // 这里跑在 reader 裸线程上（`thread::spawn`，无 Tokio 上下文），
+    // `tokio::task::spawn` 会 panic 并把读线程一起带走 ⇒ pi 写 stdout
+    // 拿到 EPIPE 直接崩。必须用 Tauri 的全局运行时派发。
+    tauri::async_runtime::spawn(async move {
+        // Fire-and-forget queued prompt: register turn debt so the resulting
+        // agent_settled consumes the debt instead of fabricating a
+        // session/complete for a user turn.
+        instance_clone.begin_debt_turn();
+        let first = instance_clone
+            .request("prompt", json!({ "message": inject_text }), RPC_TIMEOUT)
+            .await;
+        if let Err(e) = first {
+            // 上面的空闲检查与这条 prompt 之间，用户可能刚好发出下一句。
+            // 这时绝不能走「中止旧回合重发」（那是给用户交互发送用的），
+            // 也绝不能降级成 steer —— 结果排到用户那一轮之后再自成新一轮。
+            let busy = e.contains("already processing");
+            let retried = if busy {
+                instance_clone
+                    .request(
+                        "prompt",
+                        json!({
+                            "message": inject_text,
+                            "streamingBehavior": "followUp"
+                        }),
+                        RPC_TIMEOUT,
+                    )
+                    .await
+            } else {
+                Err(e)
+            };
+            if let Err(e) = retried {
+                eprintln!("[pi agent] subagent auto-inject failed for {agent_id_clone}: {e}");
+                instance_clone.end_debt_turn();
+            }
+        }
+    });
+}
+
+/// 把一条子 agent 终态结果转达给父会话（或排队等父空闲）。
+///
+/// 只在**后台**子 agent 上调用：前台子 agent 的结果就是父会话刚读到的工具
+/// 返回值，再转达一次等于让父把同一件事说两遍、白烧一个回合。
+///
+/// 投不出去时不丢弃 —— 存进 `pending_inject`，由 [`flush_pending_injections`]
+/// 在父空闲后补投。旧实现是「跳过即丢弃」：子 agent 收尾时父只要还在跑
+/// （用户刚发下一句），结果就永远进不了父会话的上下文。
+fn relay_terminal_result(
+    instance: &Arc<PiInstance>,
+    tool_call_id: &str,
+    agent_id: &str,
+    goal: &str,
+    status: &str,
+    summary: &str,
+) {
+    if status != "completed" && status != "failed" {
+        return;
+    }
+    // 一次性认领：终态记录与父 Agent 工具的「后台已启动」确认谁先到都可能，
+    // 两条路径都会走到这里。已认领过就直接返回，重复的那一条不会转达。
+    let already_claimed = {
+        let mut subs = instance.subagents.lock().unwrap();
+        match subs.get_mut(tool_call_id) {
+            Some(r) if !r.injected => {
+                r.injected = true;
+                false
+            }
+            _ => true,
+        }
+    };
+    if already_claimed {
+        return;
+    }
+    let item = PendingInjection {
+        agent_id: agent_id.to_string(),
+        goal: goal.to_string(),
+        status: status.to_string(),
+        summary: capped_summary(status, summary),
+    };
+    if can_autoinject(instance) {
+        deliver_injection(instance, item);
+    } else {
+        // 父还在跑（用户刚发下一句 / 有待结算的旁路回合）：排队等下一次
+        // settle 补投，绝不丢弃。
+        instance.pending_inject.lock().unwrap().push_back(item);
+        eprintln!("[pi agent] subagent result queued (parent busy): {agent_id}");
+    }
+}
+
+/// 父回合刚结算 ⇒ 补投排队中的子 agent 结果。
+///
+/// 一次只投一条：投出去之后父立刻进入忙碌，剩下的等那次转达自己的 settle
+/// —— 每个子 agent 的完成各占一个回合，既不会把多条结果揉成一句，也不会在
+/// 父还在跑的时候硬塞。调用点在 `agent_settled` 的收尾处（父确定空闲）。
+fn flush_pending_injections(instance: &Arc<PiInstance>) {
+    if !can_autoinject(instance) {
+        return;
+    }
+    let next = instance.pending_inject.lock().unwrap().pop_front();
+    if let Some(item) = next {
+        deliver_injection(instance, item);
     }
 }
 
@@ -6348,6 +6543,7 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                             agent_id: agent_id.clone(),
                             prompt: String::new(),
                             tool_returned: true,
+                            background: false,
                             status: Some(status.clone()),
                             injected: false,
                         },
@@ -6403,6 +6599,7 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                 }
                 rec.status = Some(status.clone());
                 let tool_returned = rec.tool_returned;
+                let background = rec.background;
                 let rec_prompt = rec.prompt.clone();
                 let rec_goal = data.get("description").and_then(Value::as_str)
                     .unwrap_or("执行子任务").to_string();
@@ -6418,105 +6615,24 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                     crate::delegations::persist_delegation_prompt(&dir, &rec_prompt);
                     crate::delegations::mark_delegation_finished(&dir, &status, &summary);
                 }
-                // Auto-return the child's successful result to the parent
-                // session: when the parent is idle and the child finished
-                // successfully, queue a follow-up prompt carrying the summary
-                // so the parent tells the user about it (report-only — the text
-                // explicitly forbids resuming the old task). Gated on the
-                // normalized terminal status (`normalize_subagent_status` —
-                // 扩展从不报 "done"，此前这里比 "done" 等于门永远关着),
-                // the parent being idle (no in-flight
-                // turn), the instance still live, and a one-shot guard so a
-                // resume/re-arm can't re-inject.
-                if status == "completed"
-                    && !summary.is_empty()
-                    && instance.initialized.load(Ordering::SeqCst)
-                    && !instance.streaming.load(Ordering::SeqCst)
-                    && instance.turn_waiter.lock().unwrap().is_none()
-                {
-                    // Claim the one-shot guard before dispatching. `rec` still
-                    // borrows the map lock we just dropped, so re-lock briefly
-                    // to flip it; if a re-arm already reset the record to
-                    // running, the guards above would have skipped this anyway.
-                    let already_injected = {
-                        let mut subs = instance.subagents.lock().unwrap();
-                        if let Some(r) = subs.get_mut(&tool_call_id) {
-                            if r.injected {
-                                true
-                            } else {
-                                r.injected = true;
-                                false
-                            }
-                        } else {
-                            true
-                        }
-                    };
-                    if !already_injected {
-                        let summary_text: String = if summary.chars().count() > 8000 {
-                            format!(
-                                "{}…[结果过长已截断]",
-                                summary.chars().take(8000).collect::<String>()
-                            )
-                        } else {
-                            summary.clone()
-                        };
-                        let goal = rec_goal.clone();
-                        let instance_clone = Arc::clone(instance);
-                        let agent_id_clone = agent_id.clone();
-                        // 这里跑在 reader 裸线程上（`thread::spawn`，无 Tokio 上下文），
-                        // `tokio::task::spawn` 会 panic 并把读线程一起带走 ⇒ pi 写 stdout
-                        // 拿到 EPIPE 直接崩。必须用 Tauri 的全局运行时派发。
-                        tauri::async_runtime::spawn(async move {
-                            // 这段文本会以 user 角色进入会话，模型把它当成"用户刚说的话"。
-                            // 原来结尾那句「请基于此结果继续」读起来就是一条新指令 ——
-                            // 后台子 agent 一交付，父会话自己开一轮把旧任务接着干完
-                            // （用户视角：我什么都没点，它又在跑刚才的事）。所以这里必须
-                            // ① 声明来源是系统转达、不是用户；② 把动作收窄到"转达结果"。
-                            // 前缀同时是界面识别符：src/lib/session-resync.ts 的
-                            // GATEWAY_NOTE_PREFIX 靠它把这条 user 记录从重开后的转录里
-                            // 剔除（否则系统转达会显示成「用户说的话」）——改前缀要两边一起改。
-                            let inject_text = format!(
-                                "【系统转达，非用户指令】你此前派发的子 agent「{goal}」已完成，结果如下：\n\
-                                 {summary_text}\n\
-                                 请只用一到三句话把这条结果转达给用户，然后结束本轮。\
-                                 不要据此继续执行之前的任务，也不要开始任何新操作；\
-                                 若结果明显还需要后续动作，只列出建议，等用户明确指示后再做。"
-                            );
-                            // Fire-and-forget queued prompt: register turn debt so
-                            // the resulting agent_settled consumes the debt instead
-                            // of fabricating a session/complete for a user turn.
-                            instance_clone.begin_debt_turn();
-                            let first = instance_clone
-                                .request("prompt", json!({ "message": inject_text }), RPC_TIMEOUT)
-                                .await;
-                            if let Err(e) = first {
-                                // 上面的空闲检查与这条 prompt 之间，用户可能刚好发出下一句。
-                                // 这时绝不能走「中止旧回合重发」（那是给用户交互发送用的），
-                                // 也绝不能降级成 steer —— 结果排到用户那一轮之后再自成新一轮。
-                                let busy = e.contains("already processing");
-                                let retried = if busy {
-                                    instance_clone
-                                        .request(
-                                            "prompt",
-                                            json!({
-                                                "message": inject_text,
-                                                "streamingBehavior": "followUp"
-                                            }),
-                                            RPC_TIMEOUT,
-                                        )
-                                        .await
-                                } else {
-                                    Err(e)
-                                };
-                                if let Err(e) = retried {
-                                    eprintln!(
-                                        "[pi agent] subagent auto-inject failed for {agent_id_clone}: {e}"
-                                    );
-                                    instance_clone.end_debt_turn();
-                                }
-                            }
-                        });
-                    }
+                // Relay the child's terminal result back into the parent
+                // session — ONLY for `run_in_background` children. Their parent
+                // tool call returned a bare "started in background" ack, so
+                // without a relay the main agent never learns the child
+                // finished (it used to be skipped whenever the parent was
+                // mid-turn, and a `failed` child was dropped outright). A
+                // foreground child's result is already the tool result the
+                // model just read — relaying that again would make the parent
+                // announce the same thing twice and burn a turn.
+                if background {
+                    relay_terminal_result(
+                        instance,
+                        &tool_call_id,
+                        &agent_id,
+                        &rec_goal,
+                        &status,
+                        &summary,
+                    );
                 }
                 if tool_returned {
                     // Parent tool call already returned — the card is still
@@ -6916,6 +7032,7 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                             agent_id: tool_call_id.clone(),
                             prompt: prompt.to_string(),
                             tool_returned: false,
+                            background: false,
                             status: None,
                             injected: false,
                         })
@@ -7019,6 +7136,7 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                             agent_id: agent_id.clone(),
                             prompt: cached_prompt.clone(),
                             tool_returned: false,
+                            background: false,
                             status: None,
                             injected: false,
                         });
@@ -7355,6 +7473,7 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                             agent_id: agent_id.clone(),
                             prompt: cached_prompt.clone(),
                             tool_returned: false,
+                            background: false,
                             status: None,
                             injected: false,
                         });
@@ -7377,6 +7496,10 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                 let mut completed_status: Option<String> = None;
                 if record_status == "background" {
                     record.tool_returned = true;
+                    // Mark the spawn as background: only these get their result
+                    // relayed back into the parent's context (see
+                    // `relay_terminal_result`).
+                    record.background = true;
                     // The extension just revealed the child's own id — persist
                     // it to the disk manifest so the timeline stays locatable
                     // after a gateway restart kills every in-memory route.
@@ -7408,7 +7531,22 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                         // tool result, which is the same child outcome).
                         let status = record.status.clone().unwrap_or_else(|| "completed".into());
                         completed_status = Some(status.clone());
+                        // Same relay as the entry_appended path: the record was
+                        // processed while this spawn looked foreground (no ack
+                        // yet), so it parked nothing. Relay it here instead.
+                        let relay_goal = rec_goal
+                            .clone()
+                            .unwrap_or_else(|| "执行子任务".to_string());
+                        let relay_summary = summary.clone();
                         drop(subagents);
+                        relay_terminal_result(
+                            instance,
+                            &tool_call_id,
+                            &agent_id,
+                            &relay_goal,
+                            &status,
+                            &relay_summary,
+                        );
                         let payload = json!({
                             "session_id": sid(),
                             "subagent_id": tool_call_id,
@@ -7482,6 +7620,12 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                 // 旗子按事实落不落：这一条 settle 属于旁路回合，用户那一轮的 waiter
                 // 还挂着 ⇒ 实例仍在忙（写死 false 会让 reaper 有权 kill 正在跑的子进程）。
                 instance.end_debt_turn();
+                // 子 agent 转达回合本身就是债务回合，结算会走到这里。排队里有
+                // 多条结果时，靠这一句把下一条串起来 —— 否则第二条要等到用户
+                // 下一次发言（普通回合结算）才会被补投。用户 Stop 掉的不补投。
+                if !cancelled {
+                    flush_pending_injections(instance);
+                }
                 return;
             }
             // Only a turn initiated by session/prompt registers a waiter.
@@ -7563,6 +7707,12 @@ fn emit_pi_event(instance: &Arc<PiInstance>, event_type: &str, message: &Value) 
                 } else {
                     json!({ "type": "agent_settled" })
                 });
+            }
+            // 父回合已结算（waiter 已交还）⇒ 补投排队中的子 agent 结果。
+            // 被用户 Stop 掉的回合不补投：那会立刻又开一轮，用户视角是「停了
+            // 又自己动」。debt 回填回合在上面就已经 return 了，走不到这里。
+            if !cancelled {
+                flush_pending_injections(instance);
             }
         }
         "auto_retry_start" => {
@@ -8012,7 +8162,10 @@ fn emit_usage(
     // real context).
     // 分母：本会话自己那个模型的窗口（见 PiInstance::context_max）。全局默认
     // 模型只作最后兜底 —— 以前它排第一，会话级模型覆盖的窗口因此被无视。
-    let context_max = instance.context_max(None);
+    // 优先用 pi 本次会话实报的窗口（context_breakdown 已记进 context_window）：
+    // 传 None 会先命中 models.json，那里可能和 pi 实际窗口不一致，导致
+    // 「浮层 87%、环才一半」这种同一 used 两个百分比的问题。
+    let context_max = instance.context_max(instance.context_window());
     // pi's last-reported totalTokens under-counts a cached/long session — it is
     // a single request's usage, not what the NEXT prompt will replay. Take the
     // jsonl active-branch estimate (same basis as context_breakdown) so the ring
@@ -8289,6 +8442,12 @@ static REMOTE_DEAD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 fn mark_remote_down(cooldown_ms: u64) {
     REMOTE_DEAD_UNTIL_MS.store(now_ms() + cooldown_ms, Ordering::SeqCst);
+}
+
+/// 显式重连 / 用户强制重探成功后清除冷却。冷却只防自动重试，不该让「刚连上」
+/// 的会话继续被当成不可达。
+pub(crate) fn clear_remote_down() {
+    REMOTE_DEAD_UNTIL_MS.store(0, Ordering::SeqCst);
 }
 
 fn remote_marked_down() -> bool {

@@ -83,10 +83,17 @@ export interface RemotePreflightResult {
   ok: boolean;
   home: string;
   uname: string;
-  node_path: string;
+  /** 从 uname 归一化出的平台 / 架构，用来选 node 发行包。 */
+  os: string;
+  arch: string;
+  tar_path: string;
+  libc: string;
+  /** true = 远端已有随包 runtime，下次连接直接复用。 */
+  runtime_installed: boolean;
+  runtime_dir: string;
   node_version: string;
-  pi_path: string;
-  pi_cli_js: string;
+  /** 非阻断提示（如 glibc 过低）。 */
+  warning: string;
   error: string;
 }
 
@@ -148,8 +155,9 @@ export async function fetchRemoteStatus(): Promise<RemoteTunnelStatus | null> {
 /**
  * 连到指定服务器。
  *
- * 后端做全套：scp bridge → 远端起 node → 本机开隧道 → 写
- * `pi.remote_rpc`/`pi.remote_cwd` → 重启 gateway。所以它**必然重启网关**，
+ * 后端做全套：下载并上传随包 runtime（node + pi + bridge）→ 远端起 bridge
+ * → 本机开隧道 → 写 `pi.remote_rpc`/`pi.remote_cwd` → 重启 gateway。
+ * 所以它**必然重启网关**，
  * 正在跑的对话会被打断 —— UI 层要自己提示。
  *
  * @param remotePath 远端项目目录（`~` 表示 home）
@@ -162,6 +170,13 @@ export async function connectRemoteProject(
   localPort?: number;
   mirror?: { written: string[]; skipped: string[]; remotePath: string } | null;
   mirrorError?: string | null;
+  extensions?: {
+    installed: string[];
+    skipped: string[];
+    failed: string[];
+    remotePath: string;
+  } | null;
+  extensionError?: string | null;
 }> {
   const api = window.electron?.helix;
   if (!api?.remoteConnect) throw new Error("远程连接 IPC 不可用");
@@ -178,6 +193,8 @@ export async function connectRemoteProject(
     localPort: r?.local_port,
     mirror: r?.mirror ?? null,
     mirrorError: r?.mirrorError ?? null,
+    extensions: r?.extensions ?? null,
+    extensionError: r?.extensionError ?? null,
   };
 }
 
@@ -189,7 +206,8 @@ export async function disconnectRemoteProject(): Promise<void> {
 }
 
 /**
- * 连接体检（向导第 2 步）：SSH 是否可达 + 远端有没有 node / pi + 远端 home。
+ * 连接体检（向导第 2 步）：SSH 可达 + 平台/架构受支持 + 有 tar + glibc。
+ * 远端不需要预装 node / pi —— runtime 由连接流程随包分发。
  * 纯只读——不碰 config.yaml、不重启网关，所以可以放心反复点「重新检测」。
  * SSH 不通时后端返回 Err（这里原样抛出，让 UI 显示原因）。
  */
@@ -248,7 +266,7 @@ export function remoteAvailable(): boolean {
  *
  * 任何异常都归一成「未配置/不可达」：探活是保守门，宁可跳过恢复也不要赌。
  */
-export async function probeRemoteReachability(): Promise<{
+export async function probeRemoteReachability(force = false): Promise<{
   configured: boolean;
   reachable: boolean;
   cooling?: boolean;
@@ -256,7 +274,9 @@ export async function probeRemoteReachability(): Promise<{
   try {
     const api = helixApi();
     if (!api?.send) return { configured: false, reachable: false };
-    const r = (await api.send("remote/probe", {})) as {
+    // force：用户显式重试（发送消息前），绕过「上次失败后 30s 冷却」的保守门；
+    // 启动路径不传，仍享受冷却，避免对关机服务器反复尝试。
+    const r = (await api.send("remote/probe", force ? { force: true } : {})) as {
       configured?: unknown;
       reachable?: unknown;
       cooling?: unknown;
@@ -326,7 +346,14 @@ export function parseRemoteWorkDir(
   const rest = dir!.slice(REMOTE_WORKDIR_PREFIX.length);
   const slash = rest.indexOf("/");
   if (slash < 0) return { targetKey: rest };
-  return { targetKey: rest.slice(0, slash), remotePath: rest.slice(slash + 1) };
+  const tail = rest.slice(slash + 1);
+  if (!tail) return { targetKey: rest.slice(0, slash) };
+  // 路径部分必须以 "/" 开头（远端绝对路径）。makeRemoteWorkDir 生成时把前导
+  // "/" 当作机器身份与路径的分隔符吃掉了，这里补回来；否则 "/home/u/proj"
+  // 往返后变成 "home/u/proj"，bridge 会拼成 "/home/u/home/u/proj"。
+  // 已经以 "/" 开头的历史键不重复补。
+  const remotePath = tail.startsWith("/") ? tail : `/${tail}`;
+  return { targetKey: rest.slice(0, slash), remotePath };
 }
 
 /**

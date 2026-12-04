@@ -6,6 +6,17 @@
 import type { StateCreator } from "zustand";
 import { useHelixStore } from "@/stores/helix-store";
 
+/**
+ * 忙标记的上界：与网关的 `COMPACTION_GUARD_MS`（600s）对齐。正常路径由
+ * `compaction_end` 或 run 的 finally 清；这里只兜底「start 收到了、end 帧却
+ * 永久丢失」的情况，避免「上下文压缩」动画行和发送闸门一起卡死到重启。
+ */
+const COMPRESSION_BUSY_MAX_MS = 600_000;
+const compressionBusyTimers = new Map<
+  string,
+  ReturnType<typeof setTimeout>
+>();
+
 interface CompressionNotice {
   ts: number;
   sessionId?: string;
@@ -77,19 +88,39 @@ export const createCompactNoticeSlice: StateCreator<
       return { compressionNotices: rest };
     }),
   compressionBusyBySession: {},
-  setCompressionBusyForSession: (sessionId, busy) =>
-    set((state) => ({
-      compressionBusyBySession: {
-        ...state.compressionBusyBySession,
-        [sessionId]: busy,
-      },
-    })),
-  clearCompressionBusyForSession: (sessionId) =>
+  setCompressionBusyForSession: (sessionId, busy) => {
+    // 先撤掉上一轮的兜底定时器（重复 start、或从 busy→idle 都要重置）。
+    const pending = compressionBusyTimers.get(sessionId);
+    if (pending) {
+      clearTimeout(pending);
+      compressionBusyTimers.delete(sessionId);
+    }
+    if (busy) {
+      const timer = setTimeout(() => {
+        compressionBusyTimers.delete(sessionId);
+        useHelixStore.getState().clearCompressionBusyForSession(sessionId);
+      }, COMPRESSION_BUSY_MAX_MS);
+      compressionBusyTimers.set(sessionId, timer);
+    }
+    set((state) => {
+      const next = { ...state.compressionBusyBySession };
+      if (busy) next[sessionId] = true;
+      else delete next[sessionId];
+      return { compressionBusyBySession: next };
+    });
+  },
+  clearCompressionBusyForSession: (sessionId) => {
+    const pending = compressionBusyTimers.get(sessionId);
+    if (pending) {
+      clearTimeout(pending);
+      compressionBusyTimers.delete(sessionId);
+    }
     set((state) => {
       if (!(sessionId in state.compressionBusyBySession)) return {};
       const { [sessionId]: _, ...rest } = state.compressionBusyBySession;
       return { compressionBusyBySession: rest };
-    }),
+    });
+  },
   isSessionCompressionBusy: (sessionId) => {
     const s = useHelixStore.getState();
     return !!s.compressionBusyBySession[sessionId ?? "__draft__"];

@@ -480,6 +480,13 @@ export interface ElectronAPI {
       remote_path?: string;
       mirror?: { written: string[]; skipped: string[]; remotePath: string } | null;
       mirrorError?: string | null;
+      extensions?: {
+        installed: string[];
+        skipped: string[];
+        failed: string[];
+        remotePath: string;
+      } | null;
+      extensionError?: string | null;
     }>;
     remoteDisconnect: () => Promise<{ ok: boolean }>;
     remotePreflight: (params: {
@@ -492,10 +499,14 @@ export interface ElectronAPI {
       ok: boolean;
       home: string;
       uname: string;
-      node_path: string;
+      os: string;
+      arch: string;
+      tar_path: string;
+      libc: string;
+      runtime_installed: boolean;
+      runtime_dir: string;
       node_version: string;
-      pi_path: string;
-      pi_cli_js: string;
+      warning: string;
       error: string;
     }>;
     remoteListPaths: (params: {

@@ -1,7 +1,20 @@
 "use client";
 
-import { GitBranch, Search, Plus, Check, AlertCircle, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  GitBranch,
+  Search,
+  Plus,
+  Check,
+  AlertCircle,
+  X,
+} from "lucide-react";
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { isElectron, electronGit } from "@/lib/electron-bridge";
 import { useHelixStore } from "@/stores/helix-store";
 
@@ -20,6 +33,15 @@ interface BranchPickerProps {
   drop?: "up" | "down";
   /** Optional extra classes for the trigger button. */
   className?: string;
+  /** Chip mode for the new-conversation status row: truncate the branch
+   *  name and show a chevron (matches the project chip next to it). */
+  compact?: boolean;
+}
+
+/** Imperative handle so an external "+" button can open the picker
+ *  straight into "create branch" input mode. */
+export interface BranchPickerHandle {
+  openCreate: () => void;
 }
 
 /**
@@ -31,13 +53,13 @@ interface BranchPickerProps {
  * a VSCode-style "Commit & Switch" modal is shown listing every affected
  * file with +/- line counts, offering "Cancel" or "Commit & Switch…".
  */
-export function BranchPicker({
-  workDir,
-  currentBranch,
-  onBranchChange,
-  drop = "down",
-  className,
-}: BranchPickerProps) {
+export const BranchPicker = forwardRef<
+  BranchPickerHandle,
+  BranchPickerProps
+>(function BranchPicker(
+  { workDir, currentBranch, onBranchChange, drop = "down", className, compact },
+  ref,
+) {
   const storeActions = useHelixStore.getState();
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<string[]>([]);
@@ -45,7 +67,7 @@ export function BranchPicker({
   const [dirtyCount, setDirtyCount] = useState(0);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
-  const ref = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
 
   // ── "Commit & Switch" confirmation dialog state ──
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -59,7 +81,7 @@ export function BranchPicker({
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node))
+      if (boxRef.current && !boxRef.current.contains(e.target as Node))
         setOpen(false);
     };
     document.addEventListener("mousedown", onDown);
@@ -119,6 +141,22 @@ export function BranchPicker({
     setNewName("");
     if (willOpen) refresh();
   };
+
+  // External "+" button（新对话屏分支芯片旁）直接唤起新建分支输入态。
+  useImperativeHandle(
+    ref,
+    () => ({
+      openCreate: () => {
+        if (!currentBranch) return;
+        setOpen(true);
+        setSearch("");
+        setCreating(true);
+        setNewName("");
+        refresh();
+      },
+    }),
+    [currentBranch, workDir],
+  );
 
   const handleSwitch = async (b: string) => {
     if (!isElectron() || !workDir) return;
@@ -218,7 +256,7 @@ export function BranchPicker({
     drop === "up" ? "bottom-full left-0 mb-1.5" : "top-full left-0 mt-1.5";
 
   return (
-    <div className="relative" ref={ref}>
+    <div className="relative" ref={boxRef}>
       <button
         type="button"
         onClick={handleOpen}
@@ -226,8 +264,15 @@ export function BranchPicker({
         className={`flex items-center gap-1 text-[calc(var(--helix-transcript-size)*0.8571)] text-foreground/60 bg-accent/40 px-2 py-1 rounded-lg shrink-0 transition-colors hover:text-foreground hover:bg-accent/60 disabled:opacity-50 disabled:cursor-default ${className ?? ""}`}
         data-tip={currentBranch ? `当前分支：${currentBranch}` : undefined}
       >
-        <GitBranch className="size-4 text-muted-foreground" />
-        <span className="whitespace-nowrap">{currentBranch}</span>
+        <GitBranch className={`shrink-0 text-muted-foreground ${compact ? "size-3.5" : "size-4"}`} />
+        <span
+          className={
+            compact ? "max-w-[140px] truncate" : "whitespace-nowrap"
+          }
+          title={compact ? currentBranch ?? undefined : undefined}
+        >
+          {currentBranch}
+        </span>
       </button>
       {open && (
         <div
@@ -452,4 +497,4 @@ export function BranchPicker({
       )}
     </div>
   );
-}
+});

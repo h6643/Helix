@@ -33,6 +33,12 @@ interface ContextReportData {
   context_used: number;
   context_percent: number;
   categories: ContextBreakdown[];
+  usage_stats?: {
+    input?: number;
+    output?: number;
+    cache_read?: number;
+    cache_write?: number;
+  };
 }
 
 // Backend categories use a chars/4 heuristic, while the top-level `used` is the
@@ -254,6 +260,29 @@ export function ContextUsageIndicator({ sessionId }: { sessionId?: string | null
         if (data.source === "pi-context" && (data.categories?.length ?? 0) > 0) {
           setReportData(data);
           contextReportCache.set(cid ?? "", data);
+          // 报告是浮层和环的同一份权威数据：顺手写回本地快照，环立刻跟浮层的
+          // 数字一致。之前弹窗只更新自己、环继续读旧快照（且分母可能来自
+          // models.json），于是出现「浮层 87%、下面圈才一半」。后端那边
+          // emit_usage 也已改用同一个 pi per-session 窗口，写回不会来回跳。
+          if (cid) {
+            const us = data.usage_stats;
+            useHelixStore.getState().setContextUsage(
+              cid,
+              data.context_max || 0,
+              data.context_used || 0,
+              data.categories,
+              undefined,
+              true,
+              us && (us.input || us.output || us.cache_read || us.cache_write)
+                ? {
+                    input: us.input || 0,
+                    output: us.output || 0,
+                    cacheRead: us.cache_read || 0,
+                    cacheWrite: us.cache_write || 0,
+                  }
+                : undefined,
+            );
+          }
         } else {
           setReportData(null);
         }

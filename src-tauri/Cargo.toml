@@ -56,6 +56,10 @@ urlencoding = "2.1.3"
 [profile.dev]
 debug = "line-tables-only"
 opt-level = 1
+# Windows MSVC + incremental 会让 rustc 产出悬空的 anon.*.llvm.* 符号，
+# link.exe 阶段报 LNK2019（rust-lang/rust#86049、#45929，A-incr-comp）。
+# 关掉增量后依赖 crate 仍走缓存，只有本 app crate 全量重编，链接稳定。
+incremental = false
 
 [profile.dev.package."*"]
 opt-level = 2
