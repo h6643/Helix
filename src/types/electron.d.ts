@@ -715,21 +715,6 @@ export interface ElectronAPI {
     /** 自动压缩开关广播：开启/关闭 pi 的回合内阈值压缩（压缩后继续任务）。 */
     piSetAutoCompactionAll: (enabled: boolean) => Promise<{ success: boolean }>;
     /**
-     * 渠道中心：一次性 pi RPC 进程执行 pi-connect 的 `/connect` 命令，
-     * 返回扩展的 notify 文本（见 src-tauri/src/pi_connect.rs）。
-     * checkin 的结果后跟着一段 status 刷新（复用同一进程）。
-     */
-    piConnectQuery: (action: "status" | "checkin") => Promise<{
-      results: Array<{
-        prompt: string;
-        success: boolean;
-        messages: Array<{
-          message: string;
-          type: "info" | "warning" | "error" | string;
-        }>;
-      }>;
-    }>;
-    /**
      * pi.dev 官方包目录搜索。
      * query 为空 = 不限（返回最热门）；pkgType / sort / page 直接下推给服务端。
      */

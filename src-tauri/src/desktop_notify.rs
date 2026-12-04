@@ -12,7 +12,7 @@
 //!     （前端 browser-automation 经 `helix_notify_scene` 报上来；这条事件只有
 //!     前端知道，pi 网关看不见）
 //!   - Scene::TurnEnd —— 回合结束 / 出错（pi_gateway 的 agent_settled）、
-//!     定时任务与渠道签到派发（scheduled_tasks）
+//!     定时任务派发（scheduled_tasks）
 //!
 //! 尽力而为：任何失败都被吞掉 —— 弹不出的 toast 绝不允许影响事件主链路。
 

@@ -496,8 +496,8 @@ export function ApiSettings({
 
   // 挂载即拉一次 pi 的模型列表：per-model 的 contextWindow / reasoning 只
   // 持久化在 ~/.pi/agent/models.json，profile 重启后只剩 id，冷启动后编辑
-  // 弹窗要靠这份数据回填。渠道 provider 列表一并刷新（扩展注册结果可能
-  // 在本会话里变过——比如刚在渠道中心重新登录）。
+  // 弹窗要靠这份数据回填。渠道 provider 列表一并刷新（pi-connect 扩展在
+  // 运行期注册，登录状态可能在本会话里变过）。
   useEffect(() => {
     void loadPiModels();
     void useHelixStore.getState().refreshPiChannelProviders();

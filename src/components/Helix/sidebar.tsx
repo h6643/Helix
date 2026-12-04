@@ -5,7 +5,6 @@ import {
   Search,
   Clock,
   Settings,
-  Cable,
   Loader2,
   Trash2,
   Folder,
@@ -521,7 +520,6 @@ export function Sidebar({ onNewTask, collapsed = false }: SidebarProps) {
   const {
     clearChat,
     toggleSettings,
-    toggleChannelsCenter,
     toggleSessionManager,
     showToast,
     setSelectedWorkDir,
@@ -530,14 +528,12 @@ export function Sidebar({ onNewTask, collapsed = false }: SidebarProps) {
     useShallow((s) => ({
       clearChat: s.clearChat,
       toggleSettings: s.toggleSettings,
-      toggleChannelsCenter: s.toggleChannelsCenter,
       toggleSessionManager: s.toggleSessionManager,
       showToast: s.showToast,
       setSelectedWorkDir: s.setSelectedWorkDir,
       setWorkDir: s.setWorkDir,
     })),
   );
-  const showChannelsCenter = useHelixStore((s) => s.showChannelsCenter);
   const showScheduledTasksPanel = useHelixStore(
     (s) => s.showScheduledTasksPanel,
   );
@@ -1602,17 +1598,6 @@ export function Sidebar({ onNewTask, collapsed = false }: SidebarProps) {
           })}
           <div className="flex-1" />
           <button
-            onClick={() => toggleChannelsCenter()}
-            data-tip="渠道中心"
-            className={`p-2.5 rounded-lg transition-colors ${
-              showChannelsCenter
-                ? "bg-sidebar-accent/70 text-sidebar-accent-foreground"
-                : "text-sidebar-foreground/60 hover:text-sidebar-foreground hover:bg-sidebar-accent/40"
-            }`}
-          >
-            <Cable className="size-[18px]" />
-          </button>
-          <button
             onClick={() => toggleSettings()}
             data-tip="设置"
             className="p-2.5 rounded-lg text-sidebar-foreground/60 hover:text-sidebar-foreground hover:bg-sidebar-accent/40 transition-colors"
@@ -2389,17 +2374,6 @@ export function Sidebar({ onNewTask, collapsed = false }: SidebarProps) {
             )}
           </div>
           <div className="px-2 py-1.5 shrink-0 space-y-0.5">
-            <button
-              onClick={() => toggleChannelsCenter()}
-              className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[calc(var(--helix-transcript-size)*0.8929)] rounded-lg transition-colors ${
-                showChannelsCenter
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                  : "text-sidebar-foreground/60 hover:text-sidebar-foreground/90 hover:bg-sidebar-accent/40"
-              }`}
-            >
-              <Cable className="size-4 shrink-0" />
-              <span>渠道中心</span>
-            </button>
             <button
               onClick={() => toggleSettings()}
               className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[calc(var(--helix-transcript-size)*0.8929)] text-sidebar-foreground/60 hover:text-sidebar-foreground/90 hover:bg-sidebar-accent/40 rounded-lg transition-colors"

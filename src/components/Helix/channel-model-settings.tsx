@@ -53,7 +53,7 @@ export function ChannelModelSettings({
             </span>
           </div>
           <p className="mt-2 text-[calc(var(--helix-transcript-size)*0.8571)] text-muted-foreground/70 leading-relaxed">
-            该渠道由 pi-connect 扩展在运行期提供给 pi，登录与凭据在「渠道中心」
+            该渠道由 pi-connect 扩展在运行期提供给 pi，登录与凭据由扩展自身
             管理，无需在这里填写 Key。在输入框的模型下拉里选中模型即可让当前
             对话使用它（按会话生效，不改全局默认模型）。
           </p>

@@ -44,7 +44,6 @@ import { createPortal } from "react-dom";
 import { AgentFlowPanel } from "./agent-flow-panel";
 import { BackgroundTasksPanel, type BgTask } from "./background-tasks-panel";
 import { BranchPicker } from "./branch-picker";
-import { preheatChannelsCenter } from "./channels-center-state";
 import { CommandPalette } from "./command-palette";
 import { ContextMenuProvider } from "./context-menu";
 import { GlobalTooltip } from "./global-tooltip";
@@ -116,11 +115,6 @@ const ScheduledTasksPanel = lazy(() =>
 );
 const CustomizePanel = lazy(() =>
   import("./customize-panel").then((m) => ({ default: m.CustomizePanel })),
-);
-const ChannelsCenterPanel = lazy(() =>
-  import("./channels-center-panel").then((m) => ({
-    default: m.ChannelsCenterPanel,
-  })),
 );
 const RuntimePanel = lazy(() =>
   import("./runtime-panel").then((m) => ({ default: m.RuntimePanel })),
@@ -289,13 +283,6 @@ interface WindowMenuItem {
 
 export function HelixLayout() {
   useCheckUpdate();
-  // 渠道中心预热：启动后先在后台跑一次 /connect status（一次性 pi 进程，
-  // 十余秒），打开面板时直接有数据，不再现场等待。延迟与更新检查同款，
-  // 让首屏与网关启动先走完；模块内有一次性的 preheated 守卫。
-  useEffect(() => {
-    const timer = window.setTimeout(preheatChannelsCenter, 5000);
-    return () => window.clearTimeout(timer);
-  }, []);
   const [showSidebar, setShowSidebar] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
@@ -595,7 +582,6 @@ export function HelixLayout() {
     (s) => s.showScheduledTasksPanel,
   );
   const showCustomizePanel = useHelixStore((s) => s.showCustomizePanel);
-  const showChannelsCenter = useHelixStore((s) => s.showChannelsCenter);
   const showRuntimePanel = useHelixStore((s) => s.showRuntimePanel);
   const showWorktreePanel = useHelixStore((s) => s.showWorktreePanel);
   const showSubAgentPanel = useHelixStore((s) => s.showSubAgentPanel);
@@ -604,14 +590,13 @@ export function HelixLayout() {
   // 覆盖页打开时把事实标到 body 上（data-helix-overlay）：浏览器原生子窗口的
   // 遮挡检测靠 body 属性变化唤醒（见 preview-rail 的 MutationObserver）。这些
   // 覆盖页不 portal 到 body，它们的挂载/卸载碰不到 body childList，不标一下
-  // 就是「渠道中心开着、网页还浮在它上面」。
+  // 就是「设置页开着、网页还浮在它上面」。
   useEffect(() => {
     const overlayOpen =
       showSessionManager ||
       showSettings ||
       showScheduledTasksPanel ||
       showCustomizePanel ||
-      showChannelsCenter ||
       showRuntimePanel ||
       showWorktreePanel ||
       showSubAgentPanel ||
@@ -624,7 +609,6 @@ export function HelixLayout() {
     showSettings,
     showScheduledTasksPanel,
     showCustomizePanel,
-    showChannelsCenter,
     showRuntimePanel,
     showWorktreePanel,
     showSubAgentPanel,
@@ -2856,11 +2840,6 @@ export function HelixLayout() {
         )}
         {showCustomizePanel && (
           <CustomizePanel onClose={() => storeActions.toggleCustomizePanel()} />
-        )}
-        {showChannelsCenter && (
-          <ChannelsCenterPanel
-            onClose={() => storeActions.toggleChannelsCenter()}
-          />
         )}
         {/* New surfaces */}
         {showActivityFeed && (

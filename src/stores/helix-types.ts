@@ -548,9 +548,7 @@ export interface ScheduledTask {
   prompt: string;
   scheduleText: string; // e.g. "every day at 9am" or "cron: 0 9 * * *"
   cronExpression?: string; // parsed cron expression
-  /** Helix 内置动作（如 "channel_checkin"）：分发不走 agent prompt，由 Rust
-   *  按动作路由到专用通道（渠道签到 = pi_connect 一次性桥）。缺省/null =
-   *  普通 agent 任务。 */
+  /** 任务动作标记（历史字段，现无内置动作使用它）。缺省/null = 普通 agent 任务。 */
   action?: string | null;
   /**
    * 会话模式，对齐 Codex 的 Scheduled Task / Scheduled Message：

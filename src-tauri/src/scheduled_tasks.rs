@@ -146,7 +146,7 @@ fn now_iso() -> String {
 ///
 /// 本文件里多个路径都会 read-modify-write 同一份 jobs.json：poller 线程的
 /// poll_due_jobs（认领时前移 next_run_at）、mark_job_fired_in_jobs、
-/// record_job_session、increment_job_run_count，以及派发到独立线程的渠道签到桥。它们各自
+/// record_job_session。它们各自
 /// load_jobs() → 改一个字段 → atomic_write_jobs()，没有锁时后写的快照会
 /// 整份覆盖先写的修改 —— 最容易被静默吃掉的是 session_id（reuse 模式丢了
 /// 它就退化成每次新建对话，而且没有任何报错）。写路径全部包进这个锁。
@@ -471,11 +471,6 @@ fn format_iso(ms: i64) -> String {
 // `scheduledTasks` bridge surface only. helix_cron_run's manual one-shot
 // dispatch has no UI either — the poller below is the single dispatcher.)
 
-/// Helix 内置任务的动作标记（jobs.json 的 `helix_action` 字段）：带标记的
-/// 任务分发时不发 agent prompt，由 dispatch_scheduled_task 按动作路由到
-/// 专用通道（渠道签到 = pi_connect 一次性桥）。
-const CHANNEL_CHECKIN_ACTION: &str = "channel_checkin";
-
 /// 会话模式字段名（jobs.json）："fresh" | "reuse"，缺省 = "fresh"。
 /// 与 Codex 的 Scheduled Task / Scheduled Message 一一对应。
 const SESSION_MODE_KEY: &str = "helix_session_mode";
@@ -554,103 +549,13 @@ fn record_job_session(job_id: &str, session_id: &str, mode: &str) {
     }
 }
 
-/// 迟到判定宽限：poller 是 5s tick，正常抖动不该被标成「补跑」。
-const LATE_GRACE_MS: i64 = 15 * 60 * 1000;
-
 /// 轮询间隔。
 const POLL_TICK: Duration = Duration::from_secs(5);
 
-/// 首轮扫描前的启动宽限。setup 之后 5s 就开扫会同时撞两件还没就绪的事
-/// （2026-10-08 21:59 实测）：常驻网关仍在冷启动 → 普通任务的 `session/new`
-/// 必失败；helix-layout 的 5s 渠道预热正占着 pi_connect 的串行锁 → 补跑签到
-/// 被 try_lock 直接拒掉。两种都已经在认领时把 next_run_at 前移，于是当天彻底
-/// 丢失。过期任务会一直是 due，晚 60s 认领不丢任何东西。
+/// 首轮扫描前的启动宽限。setup 后立刻开扫会撞上常驻网关冷启动 → 普通任务的
+/// `session/new` 必失败，而认领时已把 next_run_at 前移，于是当天彻底丢失。
+/// 过期任务会一直是 due，晚 60s 认领不丢任何东西。
 const STARTUP_GRACE: Duration = Duration::from_secs(60);
-
-/// 「原定 11:00，实际 19:32 补跑」——只在真的错过窗口时产出。
-///
-/// `due_ms` 是认领前 jobs.json 里的 `next_run_at`；由扩展事件
-/// （`task_fired`）进来的任务拿不到名义时间，传 None 就不标注。
-fn late_note(due_ms: Option<i64>) -> Option<String> {
-    let due = due_ms?;
-    let now = now_ms();
-    if now - due <= LATE_GRACE_MS {
-        return None;
-    }
-    let hhmm = |ms: i64| {
-        Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .map(|d| d.format("%H:%M").to_string())
-            .unwrap_or_else(|| "?".to_string())
-    };
-    Some(format!("原定 {}，实际 {} 补跑", hhmm(due), hhmm(now)))
-}
-
-/// 一次性播种「每日 11:00 自动领取渠道签到」任务（2026-10-08 用户要求）。
-///
-/// 幂等 + 防复活：helix_data_dir() 下的标记文件一旦落盘就永不再播种 —— 用户
-/// 手动删除该任务后，下次启动不能原地复活它。jobs.json 里已存在同动作的
-/// 任务（如换机同步）时只补标记，不重复创建；jobs.json 存在但解析失败时
-/// 跳过（绝不在损坏文件上覆写）。
-pub fn seed_channel_checkin_job() {
-    let marker = crate::paths::helix_data_dir().join("channel-checkin-seeded");
-    if marker.exists() {
-        return;
-    }
-    let _guard = JOBS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = cron_jobs_path();
-    let mut data = match std::fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(v) => v,
-            Err(_) => {
-                eprintln!("[scheduled-events] seed skipped: jobs.json unparsable");
-                return;
-            }
-        },
-        Err(_) => json!({ "jobs": [] }),
-    };
-    let jobs = match data.get_mut("jobs") {
-        Some(j) if j.is_array() => j.as_array_mut().unwrap(),
-        _ => {
-            eprintln!("[scheduled-events] seed skipped: jobs.json has no jobs array");
-            return;
-        }
-    };
-    let existing = jobs.iter().any(|j| {
-        j.get("helix_action").and_then(Value::as_str) == Some(CHANNEL_CHECKIN_ACTION)
-    });
-    if !existing {
-        let expr = "0 11 * * *";
-        let next = next_cron_occurrence(expr, now_ms());
-        let id = gen_job_id();
-        jobs.push(json!({
-            "id": id,
-            "name": "渠道中心签到",
-            "prompt": "/connect checkin",
-            "schedule": { "kind": "cron", "expr": expr, "display": "every day at 11:00" },
-            "schedule_display": "every day at 11:00",
-            "enabled": true,
-            "state": "scheduled",
-            "created_at": now_iso(),
-            "next_run_at": next.map(format_iso),
-            "last_run_at": null,
-            "helix_action": CHANNEL_CHECKIN_ACTION,
-        }));
-        data["updated_at"] = json!(now_iso());
-        if let Err(e) = atomic_write_jobs(&data) {
-            eprintln!("[scheduled-events] failed to seed channel checkin job: {e}");
-            return; // 不落标记 → 下次启动重试
-        }
-        eprintln!("[scheduled-events] seeded 渠道中心签到 job {id} (daily 11:00)");
-    }
-    if let Some(parent) = marker.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = std::fs::write(&marker, now_iso()) {
-        eprintln!("[scheduled-events] failed to write seed marker: {e}");
-    }
-}
 
 /// Start a background thread that polls for due jobs in jobs.json and consumes
 /// the extension's event files every 5 s. This thread is the SINGLE dispatcher
@@ -688,7 +593,7 @@ fn poll_due_jobs() {
         Some(j) if j.is_array() => j.as_array_mut().unwrap(),
         _ => return,
     };
-    let mut due: Vec<(String, String, String, Option<i64>)> = Vec::new();
+    let mut due: Vec<(String, String, String)> = Vec::new();
     let mut changed = false;
     for job in jobs.iter_mut() {
         if !job.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
@@ -739,7 +644,7 @@ fn poll_due_jobs() {
                     .unwrap_or("")
                     .to_string();
                 if !id.is_empty() && !prompt.is_empty() {
-                    due.push((id, label, prompt, Some(t)));
+                    due.push((id, label, prompt));
                 }
             }
             None if kind == "cron" => {
@@ -760,8 +665,8 @@ fn poll_due_jobs() {
         }
     }
     drop(_guard);
-    for (id, label, prompt, due_ms) in due {
-        dispatch_scheduled_task(&id, &label, &prompt, "auto", due_ms);
+    for (id, label, prompt) in due {
+        dispatch_scheduled_task(&id, &label, &prompt, "auto");
     }
 }
 ///
@@ -802,8 +707,7 @@ pub fn poll_scheduled_events() {
             "task_fired" => {
                 let prompt = event.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
                 let trigger = event.get("trigger").and_then(Value::as_str).unwrap_or("auto");
-                // 扩展事件里没有名义时间，迟到标注只能留给 poller 认领的那批。
-                dispatch_scheduled_task(&job_id, label, &prompt, trigger, None);
+                dispatch_scheduled_task(&job_id, label, &prompt, trigger);
             }
             "task_created" | "task_deleted" | "task_toggled" => {
                 // Informational only — the frontend picks up the change on its
@@ -833,18 +737,10 @@ fn dispatch_scheduled_task(
     label: &str,
     prompt: &str,
     trigger: &str,
-    due_ms: Option<i64>,
 ) {
     eprintln!(
         "[scheduled-events] dispatching task_fired job={job_id} label={label} trigger={trigger}"
     );
-    // 渠道签到类任务走一次性 pi_connect 桥：`/connect checkin` 的扩展 confirm
-    // 会被网关转成审批弹窗，无人值守下永远等不到回应（见 pi_gateway 的
-    // extension_ui_request 分支）；桥自动放行 confirm 且进程用完即杀。
-    if job_helix_action(job_id).as_deref() == Some(CHANNEL_CHECKIN_ACTION) {
-        dispatch_channel_checkin(job_id, label, due_ms);
-        return;
-    }
     let prompt = prompt.to_string();
     let label = label.to_string();
     let job_id = job_id.to_string();
@@ -969,103 +865,6 @@ fn dispatch_scheduled_task(
     });
 }
 
-/// 读 jobs.json 里该 job 的 `helix_action`（事件文件路径也经此取动作）。
-fn job_helix_action(job_id: &str) -> Option<String> {
-    if job_id.is_empty() {
-        return None;
-    }
-    let data = load_jobs();
-    data.get("jobs")?
-        .as_array()?
-        .iter()
-        .find(|j| j.get("id").and_then(Value::as_str) == Some(job_id))
-        .and_then(|j| j.get("helix_action").and_then(Value::as_str))
-        .map(str::to_string)
-}
-
-/// 渠道签到任务的分发：在独立线程里跑 pi_connect 桥（阻塞 ~15-150s），不占
-/// poller 的 5s tick；桥自带全局串行锁（与面板手动签到互斥）。结算走系统
-/// 通知（聚焦时静默），成功才 mark_job_fired —— next_run_at 在认领时已前移，
-/// 失败不会重试风暴，次日 11:00 再试。
-///
-/// 错过窗口的补跑（应用没开 → poller 首轮扫描即认领）会在通知正文首行标注
-/// 「原定 HH:MM，实际 HH:MM 补跑」，免得迟到的一次看起来像空转。
-fn dispatch_channel_checkin(job_id: &str, label: &str, due_ms: Option<i64>) {
-    let job_id = job_id.to_string();
-    let label = if label.is_empty() {
-        "渠道中心签到".to_string()
-    } else {
-        label.to_string()
-    };
-    let note = late_note(due_ms);
-    let prefix = note
-        .as_deref()
-        .map(|n| format!("{n}\n"))
-        .unwrap_or_default();
-    let log_note = note
-        .as_deref()
-        .map(|n| format!(" — {n}"))
-        .unwrap_or_default();
-    std::thread::Builder::new()
-        .name("channel-checkin-dispatch".into())
-        .spawn(move || {
-            eprintln!(
-                "[scheduled-events] channel checkin job {job_id} ({label}) started{log_note}"
-            );
-            match crate::pi_connect::run_checkin_blocking() {
-                Ok(v) => {
-                    let body = format!("{prefix}{}", checkin_summary(&v));
-                    crate::desktop_notify::notify(
-                        crate::desktop_notify::Scene::TurnEnd,
-                        "渠道中心签到",
-                        &body,
-                    );
-                    mark_job_fired_in_jobs(&job_id);
-                    increment_job_run_count(&job_id);
-                    eprintln!("[scheduled-events] channel checkin job {job_id} done: {body}");
-                }
-                Err(e) => {
-                    crate::desktop_notify::notify(
-                        crate::desktop_notify::Scene::TurnEnd,
-                        "渠道签到失败",
-                        &format!("{prefix}{e}"),
-                    );
-                    eprintln!("[scheduled-events] channel checkin job {job_id} failed: {e}");
-                }
-            }
-        })
-        .ok();
-}
-
-/// 从桥返回的 results 取第一段（checkin）的 notify 文案，拼成通知正文。
-fn checkin_summary(v: &Value) -> String {
-    let msgs: Vec<String> = v
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .and_then(|r| r.get("messages"))
-        .and_then(Value::as_array)
-        .map(|ms| {
-            ms.iter()
-                .filter_map(|m| m.get("message").and_then(Value::as_str))
-                // 桥进程加载全部扩展：hermes-memory 的 session backfill 播报
-                // 会混进这段 notify 流（前端渠道中心已改成 toast），桌面通知
-                // 正文里不该出现这条与签到无关的内部信息。
-                .filter(|t| {
-                    !t.starts_with("🧠 Session backfill")
-                        && !t.contains("Session backfill complete")
-                })
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if msgs.is_empty() {
-        "签到完成".to_string()
-    } else {
-        msgs.join("\n")
-    }
-}
-
 /// Update jobs.json for the fired job: set last_run_at=now, disable once-tasks,
 /// advance cron-tasks next_run_at to the real next occurrence of their
 /// expression (previously this was a flat now+60 s, which made hourly jobs
@@ -1109,48 +908,9 @@ fn mark_job_fired_in_jobs(job_id: &str) {
     }
 }
 
-/// 只累加 run_count 的写路径，给「跑了但没有会话」的任务用（渠道签到桥直接调
-/// 扩展、拿不到 session_id，因此走不成 `record_job_session`）。没有它时签到
-/// 天天在跑、UI 的执行次数却永远是 0。
-fn increment_job_run_count(job_id: &str) {
-    if job_id.is_empty() {
-        return;
-    }
-    let _guard = JOBS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut data = load_jobs();
-    let jobs = match data.get_mut("jobs") {
-        Some(j) if j.is_array() => j.as_array_mut().unwrap(),
-        _ => return,
-    };
-    let Some(job) = jobs
-        .iter_mut()
-        .find(|j| j.get("id").and_then(Value::as_str) == Some(job_id))
-    else {
-        return;
-    };
-    let runs = job.get("run_count").and_then(Value::as_u64).unwrap_or(0);
-    job["run_count"] = json!(runs + 1);
-    job["updated_at"] = json!(now_iso());
-    data["updated_at"] = json!(now_iso());
-    if let Err(e) = atomic_write_jobs(&data) {
-        eprintln!("[scheduled-events] failed to bump run_count for {job_id}: {e}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn late_note_marks_only_missed_windows() {
-        // 名义时间两小时前 = 错过窗口，必须标注；时间戳走本机时区，只断言形态。
-        let note = late_note(Some(now_ms() - 2 * 3_600_000)).expect("two hours late");
-        assert!(note.starts_with("原定 "));
-        assert!(note.ends_with(" 补跑"));
-        // poller 的 5s tick 抖动与「没有名义时间」（扩展事件进来的任务）都不标注。
-        assert!(late_note(Some(now_ms() - 60_000)).is_none());
-        assert!(late_note(None).is_none());
-    }
 
     #[test]
     fn session_binding_defaults_to_fresh() {

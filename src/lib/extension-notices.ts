@@ -2,16 +2,9 @@
  * pi 扩展「例行播报」识别 —— 集中判定，避免各处重复硬编码前缀。
  *
  * 背景：pi-hermes-memory 在每次会话启动时做 session backfill，完成后用
- * `ui.notify` 播一条「🧠 Session backfill complete: ...」。它出现在两条
- * 互不相干的通道上，而接收方都只看文本、分不清是谁发的：
- *
- *  - 常驻网关：notify 被网关统一归到 model/warning 兜底通道，
- *    agent-flow-panel 据此静默丢弃；
- *  - 渠道中心：一次性 pi 进程加载了**全部**扩展（见 pi_connect.rs），
- *    hermes-memory 的这条播报会混进 `/connect` 的 notify 流，被当成一个
- *    「渠道卡片」渲染出来 —— 就是面板里那条莫名其妙出现的行。
- *
- * 判定放在这一处，前端两处与 Rust 一处共用同一语义。
+ * `ui.notify` 播一条「🧠 Session backfill complete: ...」。常驻网关把它归到
+ * model/warning 兜底通道，agent-flow-panel 据此静默丢弃。判定集中在这里，
+ * 避免各处重复硬编码前缀。
  */
 
 const SESSION_BACKFILL_PREFIX = "🧠 Session backfill";

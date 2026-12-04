@@ -21,7 +21,6 @@ mod page_fetch;
 mod paths;
 mod pi_advanced;
 mod pi_catalog;
-mod pi_connect;
 mod pi_extensions;
 mod pi_gateway;
 /// Test-only re-exports of pi_gateway's session-trim helpers (integration
@@ -167,8 +166,6 @@ pub fn run() {
             });
             // Spawned after the
             // gateway so the pi child is ready before the first dispatch.
-            // 先播种内置任务（每日 11:00 渠道签到），再启动轮询。
-            scheduled_tasks::seed_channel_checkin_job();
             scheduled_tasks::start_scheduled_events_poller();
 
             // ── System tray ──────────────────────
@@ -466,8 +463,6 @@ pub fn run() {
             pi_advanced::helix_pi_advanced_set,
             pi_advanced::helix_project_trust_get,
             pi_advanced::helix_project_trust_set,
-            // 渠道中心：一次性 pi RPC 进程执行 pi-connect 的 /connect 命令
-            pi_connect::pi_connect_query,
             helix::pi_search_packages,
             helix::pi_install_package,
             helix::pi_uninstall_package,

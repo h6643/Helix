@@ -440,10 +440,6 @@ function buildTauriAPI(): ElectronAPI {
     // 自动压缩开关广播：pi 回合内阈值压缩（压缩后继续任务，与 CLI 一致）。
     piSetAutoCompactionAll: (enabled: boolean) =>
       invoke("pi_set_auto_compaction_all", { enabled }),
-    // 渠道中心：一次性 pi RPC 进程执行 pi-connect 的 /connect（见 pi_connect.rs）。
-    // checkin 会跟在一次 status 刷新后面（复用同一进程），results[0]/[1] 各自成段。
-    piConnectQuery: (action: "status" | "checkin") =>
-      invoke("pi_connect_query", { action }),
     // pi.dev 官方目录（不是 npm 全量搜索 —— 那个搜 `pi` 会满屏数学库）。
     // 参数全部可选：空 query = 最热门，type/sort/page 下推服务端。
     piSearchPackages: (

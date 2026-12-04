@@ -412,11 +412,11 @@ export function BrowserView({
   const forceGeomSyncRef = useRef<() => void>(() => {});
   // 拖宽时的补边画布（见几何同步里的 layoutShimmer）；平时 display:none。
   const shimmerRef = useRef<HTMLCanvasElement | null>(null);
-  // 覆盖页（渠道中心等）打开时的页面替身：原生子窗口必须给 DOM 浮层让路，但不
+  // 覆盖页（设置、计划任务等）打开时的页面替身：原生子窗口必须给 DOM 浮层让路，但不
   // 能凭空消失 —— 用一张真像素快照铺在面板位置。浮层的半透遮罩会把它压暗，
   // 效果就是普通应用「背景内容变暗冻结」的样子；窗口在浮层关闭后回来盖住它。
   //
-  // **交接不能慢于让路，否则就是「点渠道中心、网页闪一下」**：隐藏窗口发生在
+  // **交接不能慢于让路，否则就是「点设置、网页闪一下」**：隐藏窗口发生在
   // 浮层挂载后的下一个 rAF，所以替身必须在那之前就已经「在 DOM 里且解码完成」。
   // 因此这里不用 React 状态控制 <img>（挂载要渲染、data URL 要异步解码，两段都
   // 追不上 IPC），而是常挂一张画布：预拍时就把 data URL 解码成 HTMLImageElement，
@@ -664,7 +664,7 @@ export function BrowserView({
         sized &&
         !pickMode &&
         !occluded &&
-        // 覆盖页（渠道中心/设置/定制…）打开 = 全屏盖住主区，网页必须让路。
+        // 覆盖页（设置/计划任务/定制…）打开 = 全屏盖住主区，网页必须让路。
         // 它们不 portal 到 body，五点采样采不到（子窗口反而盖在它们上面），
         // 所以靠 helix-layout 标的 data-helix-overlay 判定；下面的 MutationObserver
         // 监听这个属性，开/关都会唤醒一次 push。
